@@ -3,6 +3,6 @@
 
 Features (future)
 
-- [] Timetable for running servers and appointment tracking
+ - [] Timetable for running servers and appointment tracking
 
-- [] Certain type of 积分奖励机制
+ - [] Certain type of 积分奖励机制
