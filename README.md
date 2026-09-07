@@ -192,6 +192,9 @@ surp/
 ```text
 users
   id, email, display_name, is_admin, hashed_password, created_at
+  bio, contact_email, wechat, wechat_group_nick, contact_other
+  notify_by_email
+  # 登录邮箱不自动公开；联系方式自愿、圈内可见
   # 没有 host/renter 角色字段；出租或租用看你有没有机器、有没有预约
 
 invites
@@ -236,7 +239,9 @@ rejected          cancelled
 | --- | --- | --- | --- |
 | 鉴权 | `POST` | `/auth/register` | 邀请码 + 邮箱 + 密码 |
 | | `POST` | `/auth/login` | 发 JWT |
-| | `GET` | `/auth/me` | 当前用户 |
+| | `GET` | `/auth/me` | 当前用户（含资料、联系方式、通知开关） |
+| | `PATCH` | `/auth/me` | 改显示名、简介、公开联系方式、是否接收报备邮件 |
+| 主页 | `GET` | `/people/{id}` | 圈内可见的个人主页 + 挂出的机器 |
 | 邀请 | `POST` | `/invites` | 管理员生成邀请码 |
 | 机器 | `GET` | `/machines` | 目录；可按 `kind=cpu\|gpu\|mixed`、空闲筛 |
 | | `POST` | `/machines` | 上架自己的机器 |
@@ -261,9 +266,10 @@ rejected          cancelled
 | 路径（建议） | 内容 |
 | --- | --- |
 | `/login`、`/register` | 登录；邀请码注册 |
-| `/` 或 `/machines` | 圈子里的机器：按纯 CPU / 纯 GPU / 混合筛选，卡片上标 kind、CPU 核数、GPU、是否需审批、下一空档 |
-| `/machines/[id]` | 规格（含「CPU 偏弱」这类说明）+ 周视图日历 + 提交预约。自己的机器不显示「预约自己」 |
-| `/me` | 个人主页：我挂出去的 + 我约的，一眼两边 |
+| `/` 或 `/machines` | 圈子里的机器目录：一行一条，kind、规格、是否需审批、下一空档、机主 |
+| `/machines/[id]` | 规格 + 机主联系方式 + 周视图日历 + 提交预约。自己的机器不显示「预约自己」 |
+| `/people/[id]` | 别人的主页：简介、自愿留下的联系方式、挂出的机器 |
+| `/me` | 自己的主页：简介、联系方式、通知开关；不是审批后台 |
 | `/me/machines` | 上架 / 编辑 / 可用性窗口 |
 | `/me/inbox` | 别人约我机器的待审批 |
 | `/me/bookings` | 我向别人提交的预约 |
@@ -289,6 +295,8 @@ rejected          cancelled
 10. **SSH 不进 Phase 1。** 批准后先展示机主填写的「如何连接」纯文本；自动拼 `ssh` 命令放 Phase 2。
 11. **中国时区。** 存储带时区时间，界面按上海时区。
 12. **Token 与机器分模型。** Phase 1 先把三类机器日历做稳。
+13. **联系方式自愿、圈内可见。** 登录邮箱只用于登录和报备通知，不自动出现在主页。想给别人看的邮箱、微信、群昵称、其他，在自己主页上选填。
+14. **报备可以发邮件给机主。** 邮件发到登录邮箱，可在主页关掉。没配 SMTP 时静默跳过，不挡预约。
 
 ---
 
@@ -314,6 +322,7 @@ rejected          cancelled
 
 - [ ] 机器上的 SSH 档案（用户、端口、跳板、备注）
 - [ ] 预约批准后展示可复制的 `ssh` 命令
+- [ ] 报备邮件通知机主（配好 SMTP 后生效；代码已留钩子）
 - [ ] （可选）预约到期前提醒
 
 ### Phase 3 — 积分奖励
