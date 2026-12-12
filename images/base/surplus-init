@@ -1,6 +1,12 @@
 #!/bin/bash
 # PID 1's child in every instance (docker --init is PID 1).
+# The node agent bind-mounts its own copy over /usr/local/bin/surplus-init in every
+# container (node/surplus_node/assets/surplus-init, kept identical to this file), so
+# saved user images get fixes too.
 set -u
+
+# per-instance SSH host keys (images ship without any)
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1
 
 # ---- login ---------------------------------------------------------------
 if [ -n "${SURPLUS_PASSWORD:-}" ]; then
@@ -56,8 +62,23 @@ fi
 mkdir -p /run/sshd /root/data
 /usr/sbin/sshd -E /var/log/sshd.log
 
+# Jupyter over TLS: its token is the root password, and the port is reachable on the
+# LAN. Self-signed certificate made once per instance.
+JTLS=()
+if command -v openssl >/dev/null 2>&1; then
+    mkdir -p /etc/surplus-jupyter && chmod 700 /etc/surplus-jupyter
+    if [ ! -s /etc/surplus-jupyter/cert.pem ]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+            -subj "/CN=$(hostname)" -keyout /etc/surplus-jupyter/key.pem -out /etc/surplus-jupyter/cert.pem \
+            >/dev/null 2>&1
+    fi
+    [ -s /etc/surplus-jupyter/cert.pem ] && JTLS=(--ServerApp.certfile=/etc/surplus-jupyter/cert.pem
+                                                  --ServerApp.keyfile=/etc/surplus-jupyter/key.pem)
+fi
+
 cd /root
-nohup /opt/venv/bin/jupyter lab --allow-root --no-browser --ip=0.0.0.0 --port=8888 \
+[ -x /opt/venv/bin/jupyter ] && nohup /opt/venv/bin/jupyter lab --allow-root --no-browser --ip=0.0.0.0 --port=8888 \
+    "${JTLS[@]}" \
     --ServerApp.root_dir=/root --IdentityProvider.token="${SURPLUS_PASSWORD:-}" \
     --ServerApp.terminado_settings='{"shell_command":["/bin/bash","-l"]}' \
     > /var/log/jupyter.log 2>&1 &

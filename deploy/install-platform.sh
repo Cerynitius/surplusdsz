@@ -49,17 +49,35 @@ if [ ! -f /etc/surplus-api.env ]; then
 DATABASE_URL=sqlite:////var/lib/surplus-api/surplus.db
 JWT_SECRET=$(rnd 48)
 JWT_EXPIRE_DAYS=7
-CORS_ORIGINS=http://${PUBLIC_HOST}:3000
+CORS_ORIGINS=https://${PUBLIC_HOST}
 BOOTSTRAP_ADMIN_EMAIL=admin@surplus.local
 BOOTSTRAP_ADMIN_PASSWORD=${ADMIN_PW}
 BOOTSTRAP_INVITE_CODES=$(rnd 6),$(rnd 6),$(rnd 6)
 BOOTSTRAP_DEMO=false
-PUBLIC_APP_URL=http://${PUBLIC_HOST}:3000
+PUBLIC_APP_URL=https://${PUBLIC_HOST}
 EOF
     chmod 640 /etc/surplus-api.env
     chgrp surplus /etc/surplus-api.env
     echo "first install: admin@surplus.local / ${ADMIN_PW}  (also in /etc/surplus-api.env)"
 fi
+
+# ---- tenant network isolation + HTTPS entry (idempotent) ----------------------
+install -d /etc/surplus
+install -m 644 "$BUNDLE/deploy/surplus-netiso.nft" /etc/surplus/netiso.nft
+install -m 644 "$BUNDLE/deploy/surplus-netiso.service" /etc/systemd/system/surplus-netiso.service
+systemctl daemon-reload
+systemctl enable surplus-netiso.service >/dev/null
+systemctl reload-or-restart surplus-netiso.service
+if ! need nginx; then apt-get install -y -q nginx; fi
+if [ ! -f /etc/nginx/surplus-web/cert.pem ]; then
+    install -d -m 700 /etc/nginx/surplus-web
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj "/CN=surplusdsz ${PUBLIC_HOST}" -addext "subjectAltName=IP:${PUBLIC_HOST},DNS:localhost" \
+        -keyout /etc/nginx/surplus-web/key.pem -out /etc/nginx/surplus-web/cert.pem 2>/dev/null
+fi
+install -m 644 "$BUNDLE/deploy/surplus-web-tls.conf" /etc/nginx/conf.d/surplus-web-tls.conf
+if [ -L /etc/nginx/sites-enabled/default ]; then rm /etc/nginx/sites-enabled/default; fi
+nginx -t && systemctl reload nginx
 
 # ---- services ------------------------------------------------------------------
 install -m 644 "$BUNDLE/deploy/surplus-api.service" "$BUNDLE/deploy/surplus-web.service" /etc/systemd/system/

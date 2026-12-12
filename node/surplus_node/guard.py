@@ -9,7 +9,10 @@ drops off the network. So:
    (instances cannot lower it: containers lack CAP_SYS_RESOURCE). The platform
    and system services get negative scores from their systemd units.
 2. Before the kernel has to act, when available memory stays below the floor
-   (or memory pressure stays high), stop containers one at a time, cheapest loss first:
+   (or memory pressure stays high), act one step at a time, cheapest loss first:
+     0. memory lent by the memory balloon (membal.py) beyond an instance's guarantee
+        is taken back, biggest loan first (the instance keeps running; processes over
+        its guarantee may be OOM-killed inside it)
      a. orphan containers (surplus label, unknown to this node: nobody is billed for them)
      b. idle instances, the one idle longest first
      c. busy instances, the one started last first (least run time lost)
@@ -67,6 +70,7 @@ class Guard:
         self.strikes = 0
         self.last_shed = 0.0
         self.last_oom_fix = 0.0
+        self.membal = None              # set by the app
         self._stop = threading.Event()
 
     def start(self) -> None:
@@ -112,7 +116,12 @@ class Guard:
     def shed_order(self, now: float) -> list[dict]:
         """Running containers, most expendable first."""
         known = {i.id for i in self.manager.state.list()}
+        names = {i.id: i.name for i in self.manager.state.list()}
         order = []
+        if self.membal is not None:
+            order += [{"kind": "loan", "id": x["id"], "name": names.get(x["id"]),
+                       "why": f"先收回借用的 {x['gb']} GB 内存（实例不关机，超出保底的进程可能被结束）"}
+                      for x in self.membal.loans_in_use()]
         for cid, iid in docker_ops.container_ids().items():
             if iid not in known and docker_ops.is_running(cid):
                 order.append({"kind": "orphan", "container": cid, "id": iid, "why": "不属于任何实例的遗留容器"})
@@ -148,8 +157,12 @@ class Guard:
         self.last_shed = now
         self.strikes = 0
         reason = (f"宿主机内存不足（可用 {avail:.1f} GB，下限 {self.floor_gb(total):.1f} GB，"
-                  f"内存压力 {psi:.0f}%），按顺序自动关机：{victim['why']}")
-        if victim["kind"] == "orphan":
+                  f"内存压力 {psi:.0f}%），"
+                  + ("" if victim["kind"] == "loan" else "按顺序自动关机：") + victim["why"])
+        if victim["kind"] == "loan":
+            rid = self.membal.revoke_biggest() if self.membal is not None else None
+            self.manager.state.event(rid or victim["id"], "guard_revoked_loan", reason)
+        elif victim["kind"] == "orphan":
             try:
                 docker_ops.stop(victim["container"])
             except docker_ops.DockerError:

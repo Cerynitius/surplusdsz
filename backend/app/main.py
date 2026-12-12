@@ -27,6 +27,9 @@ async def lifespan(_app: FastAPI):
 
 
 settings = get_settings()
+# with the built-in secret anyone can sign a login token for any user: only for local development
+if settings.jwt_secret == "dev-change-me" and not settings.public_app_url.startswith(("http://localhost", "http://127.0.0.1")):
+    raise RuntimeError("JWT_SECRET is the built-in default; set a random one in the env file")
 app = FastAPI(
     title="surplusdsz",
     description="校园熟人之间的闲置算力共享站",

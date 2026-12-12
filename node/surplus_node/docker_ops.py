@@ -26,11 +26,17 @@ def container_name(iid: str) -> str:
     return f"sd-{iid[:12]}"
 
 
+# Bump when the security options baked into containers change: a stopped instance whose
+# container was made with older options is recreated (system disk kept) on its next start.
+SECURITY_VERSION = "sec3"
+INIT_SCRIPT = Path(__file__).resolve().parent / "assets" / "surplus-init"
+
+
 def gpu_signature(alloc: Allocation | None) -> str:
-    """What is baked into a container at create time (devices + HAMi limits)."""
+    """What is baked into a container at create time (security options, devices, HAMi limits)."""
     if not alloc or not alloc.gpus:
-        return "none"
-    return json.dumps([[g.uuid, g.mem_limit_mib, g.sm_limit_pct] for g in alloc.gpus])
+        return f"{SECURITY_VERSION}|none"
+    return f"{SECURITY_VERSION}|" + json.dumps([[g.uuid, g.mem_limit_mib, g.sm_limit_pct] for g in alloc.gpus])
 
 
 def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dict, data_dir: Path,
@@ -40,6 +46,8 @@ def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dic
     args = [
         "create", "--name", name, "--hostname", hostname[:63] or name,
         "--label", f"{LABEL}={iid}", "--init",
+        # no raw sockets (ARP spoofing / sniffing other tenants on the bridge), no device nodes
+        "--cap-drop", "NET_RAW", "--cap-drop", "MKNOD",
         # the kernel OOM killer takes instance processes before the platform and system services
         "--oom-score-adj", "500",
         "--cpuset-cpus", ",".join(map(str, alloc.cpus)), "--cpuset-mems", ",".join(map(str, alloc.mems)),
@@ -47,6 +55,8 @@ def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dic
         "--shm-size", f"{shm}g", "--pids-limit", "8192", "--ulimit", "memlock=-1:-1",
         "-p", f"{ports['ssh']}:22", "-p", f"{ports['jupyter']}:8888", "-p", f"{ports['app']}:6006",
         "-v", f"{data_dir}:/root/data",
+        # the node's own init (TLS Jupyter, host keys) also for saved user images
+        "-v", f"{INIT_SCRIPT}:/usr/local/bin/surplus-init:ro",
         "-e", f"SURPLUS_PASSWORD={password}",
         "-e", f"SURPLUS_SSH_PUBKEY={ssh_pubkey or ''}",
         # OMP/MKL thread counts are set by surplus-init from the live cpuset at every

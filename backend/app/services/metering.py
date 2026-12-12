@@ -48,6 +48,9 @@ def post_txn(db: Session, user: User, kind: str, amount: float, detail: str,
 
 
 def apply_node_view(inst: Instance, view: dict) -> None:
+    # a node only speaks for the instance it was asked about
+    if not isinstance(view, dict) or str(view.get("id")) != str(inst.id):
+        return
     inst.status = "running" if view.get("running") else "stopped"
     inst.gpu_mode = view.get("gpu_mode") or inst.gpu_mode
     inst.alloc = view.get("alloc")

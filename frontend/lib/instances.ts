@@ -58,7 +58,8 @@ export function sshCommands(inst: Instance): string[] {
 export function jupyterUrls(inst: Instance): string[] {
   if (!inst.ports) return [];
   const hosts = inst.connect_hosts.length ? inst.connect_hosts : ["<机器地址>"];
-  return hosts.map((h) => `http://${h}:${inst.ports!.jupyter}/lab?token=${inst.password ?? ""}`);
+  // Jupyter is served over TLS (self-signed, per instance): its token is the root password
+  return hosts.map((h) => `https://${h}:${inst.ports!.jupyter}/lab?token=${encodeURIComponent(inst.password ?? "")}`);
 }
 
 export function mib(v: number): string {

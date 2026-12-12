@@ -86,3 +86,12 @@ def test_image_in_use_cannot_be_deleted(mgr):
     mgr.m.delete_image("img-000003")
     assert mgr.m.state.image_get("img-000003") is None
     assert ("rmi", "surplus-user/img000003:latest") in mgr.calls["rmi"]
+
+
+def test_node_init_matches_image_init():
+    """The node mounts its copy of surplus-init over the image's: keep both identical."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    node = (root / "node/surplus_node/assets/surplus-init").read_text()
+    image = (root / "images/base/surplus-init").read_text()
+    assert node == image

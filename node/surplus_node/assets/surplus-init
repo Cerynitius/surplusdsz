@@ -1,0 +1,86 @@
+#!/bin/bash
+# PID 1's child in every instance (docker --init is PID 1).
+# The node agent bind-mounts its own copy over /usr/local/bin/surplus-init in every
+# container (node/surplus_node/assets/surplus-init, kept identical to this file), so
+# saved user images get fixes too.
+set -u
+
+# per-instance SSH host keys (images ship without any)
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1
+
+# ---- login ---------------------------------------------------------------
+if [ -n "${SURPLUS_PASSWORD:-}" ]; then
+    echo "root:${SURPLUS_PASSWORD}" | chpasswd
+fi
+mkdir -p /root/.ssh && chmod 700 /root/.ssh
+if [ -n "${SURPLUS_SSH_PUBKEY:-}" ]; then
+    touch /root/.ssh/authorized_keys
+    grep -qxF "${SURPLUS_SSH_PUBKEY}" /root/.ssh/authorized_keys || echo "${SURPLUS_SSH_PUBKEY}" >> /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+fi
+
+# ---- environment for SSH sessions (sshd does not pass docker's env on) ----
+# count the threads this container may run on right now (cpuset can change on resize);
+# GNU nproc honours OMP_NUM_THREADS, so drop it for the count
+CPUS="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
+export OMP_NUM_THREADS=${CPUS} MKL_NUM_THREADS=${CPUS}
+cat > /etc/profile.d/surplus.sh <<EOF
+export PATH=/opt/venv/bin:\$PATH
+export OMP_NUM_THREADS=${CPUS}
+export MKL_NUM_THREADS=${CPUS}
+export HF_ENDPOINT=https://hf-mirror.com
+export TZ=Asia/Shanghai
+export LANG=C.UTF-8
+EOF
+# /etc/environment is read for every SSH session, including `ssh host cmd`
+cat > /etc/environment <<EOF
+PATH="/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+OMP_NUM_THREADS=${CPUS}
+MKL_NUM_THREADS=${CPUS}
+HF_ENDPOINT=https://hf-mirror.com
+TZ=Asia/Shanghai
+LANG=C.UTF-8
+EOF
+
+# ---- vGPU env for SSH sessions: same limits as the container, so HAMi-core sees
+# consistent values (and stays quiet) in every login shell
+HAMI_ENV="$(env | grep -E '^(CUDA_DEVICE_MEMORY_LIMIT_[0-9]+|CUDA_DEVICE_SM_LIMIT_[0-9]*|CUDA_DEVICE_MEMORY_SHARED_CACHE|GPU_CORE_UTILIZATION_POLICY|LIBCUDA_LOG_LEVEL)=' || true)"
+if [ -n "$HAMI_ENV" ]; then
+    echo "$HAMI_ENV" >> /etc/environment
+    echo "$HAMI_ENV" | sed 's/^/export /' >> /etc/profile.d/surplus.sh
+fi
+
+# ---- vGPU: write the slice limits into the shared region before any user process ----
+# HAMi-core takes the limits from whichever process creates the region first; later
+# processes (SSH sessions without these env vars) inherit them from the region.
+if [ -f /etc/ld.so.preload ] && [ -f /usr/local/hami/libvgpu.so ]; then
+    mkdir -p /var/run/hami /tmp/vgpulock
+    python3 -c 'import ctypes; ctypes.CDLL("libcuda.so.1").cuInit(0)' >/var/log/hami-init.log 2>&1 || true
+fi
+
+# ---- services ------------------------------------------------------------
+mkdir -p /run/sshd /root/data
+/usr/sbin/sshd -E /var/log/sshd.log
+
+# Jupyter over TLS: its token is the root password, and the port is reachable on the
+# LAN. Self-signed certificate made once per instance.
+JTLS=()
+if command -v openssl >/dev/null 2>&1; then
+    mkdir -p /etc/surplus-jupyter && chmod 700 /etc/surplus-jupyter
+    if [ ! -s /etc/surplus-jupyter/cert.pem ]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+            -subj "/CN=$(hostname)" -keyout /etc/surplus-jupyter/key.pem -out /etc/surplus-jupyter/cert.pem \
+            >/dev/null 2>&1
+    fi
+    [ -s /etc/surplus-jupyter/cert.pem ] && JTLS=(--ServerApp.certfile=/etc/surplus-jupyter/cert.pem
+                                                  --ServerApp.keyfile=/etc/surplus-jupyter/key.pem)
+fi
+
+cd /root
+[ -x /opt/venv/bin/jupyter ] && nohup /opt/venv/bin/jupyter lab --allow-root --no-browser --ip=0.0.0.0 --port=8888 \
+    "${JTLS[@]}" \
+    --ServerApp.root_dir=/root --IdentityProvider.token="${SURPLUS_PASSWORD:-}" \
+    --ServerApp.terminado_settings='{"shell_command":["/bin/bash","-l"]}' \
+    > /var/log/jupyter.log 2>&1 &
+
+exec sleep infinity

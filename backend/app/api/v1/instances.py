@@ -118,7 +118,7 @@ def _check_runway(user: User, machine: Machine, spec: dict) -> None:
 def ondemand_info(machine_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     m = _machine(db, machine_id)
     try:
-        node = node_client.call(m, "GET", "/v1/node", timeout=15)
+        node = node_client.node_info(m, timeout=15)
     except node_client.NodeError as e:
         raise _node_error(e)
     return {
@@ -147,14 +147,22 @@ def put_node_config(machine_id: UUID, body: NodeConfig, db: Session = Depends(ge
     if m.owner_id != user.id and not user.is_admin:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "只有机主能改")
     m.on_demand = body.on_demand
-    m.node_url = body.node_url
-    if body.node_token:                  # write-only; empty keeps the old one
+    url = None
+    if body.node_url:
+        try:
+            url = node_client.normalize_node_url(body.node_url)
+        except ValueError as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
+    if url != m.node_url and not body.node_token:
+        m.node_token = None              # never send the old token to a new address
+    m.node_url = url
+    if body.node_token:                  # write-only; empty keeps the old one (same address only)
         m.node_token = body.node_token
     m.connect_hosts = body.connect_hosts
     m.price_cpu, m.price_mem, m.price_gpu = body.price_cpu, body.price_mem, body.price_gpu
     if m.on_demand:
         try:
-            node_client.call(m, "GET", "/v1/node", timeout=15)
+            node_client.node_info(m, timeout=15)
         except node_client.NodeError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"节点程序验证失败：{e.detail}")
     db.commit()
@@ -165,7 +173,7 @@ def put_node_config(machine_id: UUID, body: NodeConfig, db: Session = Depends(ge
 def recommend_spec(body: RecommendIn, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     m = _machine(db, body.machine_id)
     try:
-        node = node_client.call(m, "GET", "/v1/node", timeout=15)
+        node = node_client.node_info(m, timeout=15)
         rec = recommend.recommend(body.workload, body.params, node, m.gpu_model or "")
     except node_client.NodeError as e:
         raise _node_error(e)
@@ -191,10 +199,17 @@ def list_instances(db: Session = Depends(get_db), user: User = Depends(get_curre
     insts = list(insts) + list(shared)
     views: dict[str, dict] = {}
     for m in {i.machine for i in insts}:
+        # a node only speaks for instances that live on its own machine
+        mine = {str(i.id) for i in insts if i.machine_id == m.id}
         try:
-            views.update({v["id"]: v for v in node_client.call(m, "GET", "/v1/instances", timeout=10)})
+            got = node_client.call(m, "GET", "/v1/instances", timeout=10)
         except node_client.NodeError:
-            pass
+            continue
+        if not isinstance(got, list):
+            continue
+        for v in got:
+            if isinstance(v, dict) and str(v.get("id")) in mine:
+                views[str(v["id"])] = v
     out = []
     for i in insts:
         v = views.get(str(i.id))
@@ -212,7 +227,7 @@ def get_instance(iid: UUID, db: Session = Depends(get_db), user: User = Depends(
     try:
         view = node_client.call(inst.machine, "GET", f"/v1/instances/{iid}", timeout=10)
         events = node_client.call(inst.machine, "GET", f"/v1/instances/{iid}/events", timeout=10)
-        node = node_client.call(inst.machine, "GET", "/v1/node", timeout=10)
+        node = node_client.node_info(inst.machine, timeout=10)
         metering.apply_node_view(inst, view)
         db.commit()
     except node_client.NodeError:

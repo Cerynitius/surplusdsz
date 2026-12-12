@@ -1,0 +1,14 @@
+[Unit]
+Description=surplus tenant network isolation (nftables)
+After=network-pre.target
+Before=docker.service surplus-node.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/surplus/netiso.nft
+ExecReload=/usr/sbin/nft -f /etc/surplus/netiso.nft
+
+[Install]
+WantedBy=multi-user.target

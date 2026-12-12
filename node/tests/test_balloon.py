@@ -65,3 +65,40 @@ def test_borrower_never_gets_own_guaranteed_threads():
     a = Member("a", [0, 1, 2, 3], busy_cores=4.0, idle_ticks=0)
     out = plan([a], free=[0, 1, 2, 3, 4], node_of=node_of, p=P)
     assert out["a"] == [4]
+
+
+# ---- core-aware scheduling -------------------------------------------------
+# 8 cores x 2 threads: core k = threads (k, k+8); node 0 = cores 0-3, node 1 = cores 4-7
+sib = lambda c: (c % 8, c % 8 + 8)
+node8 = lambda c: 0 if c % 8 < 4 else 1
+
+
+def test_borrower_takes_both_threads_of_a_core():
+    busy = Member("busy", [0, 8, 3, 11], busy_cores=4.0, idle_ticks=0, pressure=0.5)
+    out = plan([busy], free=[1, 9, 2, 10, 5, 13], node_of=node8, p=P, siblings=sib)
+    assert out["busy"] == [1, 2, 9, 10]          # two whole cores, own node first
+
+
+def test_no_borrowing_next_to_a_busy_tenants_thread():
+    owner = Member("owner", [3], busy_cores=1.0, idle_ticks=0, pressure=0.0)   # odd alloc: thread 11 is free
+    busy = Member("busy", [0, 8], busy_cores=2.0, idle_ticks=0, pressure=0.5)
+    out = plan([owner, busy], free=[11], node_of=node8, p=P, siblings=sib)
+    assert out["busy"] == []
+
+
+def test_lender_keeps_whole_cores_and_lends_whole_cores():
+    busy = Member("busy", [0, 8, 1, 9], busy_cores=4.0, idle_ticks=0, pressure=0.5)
+    idle = Member("idle", [2, 10, 3, 11], busy_cores=0.0, idle_ticks=9)
+    out = plan([busy, idle], free=[], node_of=node8, p=P, siblings=sib)
+    assert out["busy"] == [3, 11]                # core 2 (threads 2, 10) kept by the lender
+
+
+def test_full_but_not_queueing_gets_nothing():
+    # one thread per CPU: 100 % busy but no task waits, more CPUs would not help
+    busy = Member("busy", [0, 1, 2, 3], busy_cores=4.0, idle_ticks=0, pressure=0.01)
+    assert plan([busy], free=[4, 5, 6, 7], node_of=node_of, p=P)["busy"] == []
+
+
+def test_queue_gone_and_threads_unused_returns_a_step():
+    b = Member("b", [0, 1, 2, 3], busy_cores=4.0, idle_ticks=0, borrowed=[4, 5, 6, 7], pressure=0.0)
+    assert plan([b], free=[4, 5, 6, 7], node_of=node_of, p=P)["b"] == []

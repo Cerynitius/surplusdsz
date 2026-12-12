@@ -50,6 +50,7 @@ class Manager:
         # instances whose container is being committed to an image (no start/resize/delete meanwhile)
         self.busy: dict[str, str] = {}
         self.balloon = None             # set by the app: takes lent threads back before allocation
+        self.membal = None              # set by the app: takes lent memory back before allocation
 
     # ---- helpers --------------------------------------------------------
     def _inst_dir(self, iid: str) -> Path:
@@ -152,6 +153,9 @@ class Manager:
                 raise InstanceError(str(e), 409)
             if self.balloon is not None:
                 self.balloon.release(alloc.cpus)
+            if self.membal is not None:
+                for rid in self.membal.make_room(alloc.mem_gb):
+                    self.state.event(iid, "membal_made_room", f"开机前收回实例 {rid[:8]} 借用的内存")
             disks.mount(self.s.data_root, iid)
             sig = docker_ops.gpu_signature(alloc)
             name = docker_ops.container_name(iid)
@@ -319,6 +323,12 @@ class Manager:
                     self.state.event(inst.id, "exited", inst.note)
 
     def remount_all(self) -> None:
+        # state.db holds instance passwords; instance dirs hold their disks
+        for p in (self.s.data_root, self.s.state_db):
+            try:
+                p.chmod(0o700 if p.is_dir() else 0o600)
+            except OSError:
+                pass
         for inst in self.state.list():
             try:
                 disks.mount(self.s.data_root, inst.id)

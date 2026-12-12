@@ -131,6 +131,11 @@ export default function InstanceDetailPage() {
                 {inst.balloon.lent_threads ? `空闲中，${inst.balloon.lent_threads} 个线程暂借给别人（你一忙立刻收回）` : ""}
               </p>
             ) : null}
+            {running && inst.balloon?.mem_borrowed_gb ? (
+              <p className="mt-1 text-xs text-muted">
+                内存气球：保底 {inst.balloon.mem_guaranteed_gb} GB，临时多借 {inst.balloon.mem_borrowed_gb} GB（不加钱；宿主机内存紧张时收回，超出保底的进程可能被结束）
+              </p>
+            ) : null}
             {inst.spec.image ? <p className="mt-1 text-xs text-muted">镜像 {inst.spec.image}</p> : null}
             {inst.note ? <p className="mt-2 text-sm text-danger">{inst.note}</p> : null}
           </div>

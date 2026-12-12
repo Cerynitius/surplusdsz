@@ -222,15 +222,26 @@ class Allocator:
         return out
 
     def _pick_cpus(self, n: int, used: set[int], gpu_nodes: list[int], prefer: Allocation | None) -> list[int]:
+        # Whole physical cores only. Two tenants on the hyperthreads of one core could read
+        # each other's data through the core (MDS / MMIO / TAA report "SMT vulnerable" on
+        # this class of CPU), and core scheduling (coresched.py) would make them take turns,
+        # so neither would get its guarantee. An odd request gets its core's other thread
+        # too (billing follows the request, not the cpuset).
         blocked = used | self.reserved_cpus
+
+        def whole(core) -> bool:
+            return all(t not in blocked for t in core.threads)
+
         if prefer:
-            keep = [c for c in prefer.cpus if c not in blocked]
+            mine = set(prefer.cpus)
+            keep: list[int] = []
+            for cores in self.topo.nodes.values():
+                for core in cores:
+                    if len(keep) < n and whole(core) and all(t in mine for t in core.threads):
+                        keep += core.threads
             if len(keep) >= n:
-                return sorted(keep[:n])
-        free_by_node = {
-            node: [c for c in cores if any(t not in blocked for t in c.threads)]
-            for node, cores in self.topo.nodes.items()
-        }
+                return sorted(keep)
+        free_by_node = {node: [c for c in cores if whole(c)] for node, cores in self.topo.nodes.items()}
         all_gpu_nodes = {g.numa_node for g in self.topo.gpus}
 
         def node_order() -> list[int]:
@@ -242,17 +253,13 @@ class Allocator:
 
         picked: list[int] = []
         for node in node_order():
-            cores = free_by_node[node]
-            # whole free cores first, then half-used ones
-            whole = [c for c in cores if all(t not in blocked for t in c.threads)]
-            half = [c for c in cores if c not in whole]
-            for core in whole + half:
-                for t in core.threads:
-                    if t not in blocked and len(picked) < n:
-                        picked.append(t)
+            for core in free_by_node[node]:
                 if len(picked) >= n:
-                    return sorted(picked)
-        raise AllocationError(f"CPU 不够：还剩 {len(picked)} 个线程，需要 {n} 个")
+                    break
+                picked += core.threads
+            if len(picked) >= n:
+                return sorted(picked)
+        raise AllocationError(f"CPU 不够：完整空闲的物理核只够 {len(picked)} 个线程，需要 {n} 个")
 
     @staticmethod
     def _free_threads(cores, blocked) -> int:

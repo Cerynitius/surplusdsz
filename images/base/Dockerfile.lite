@@ -2,7 +2,7 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive TZ=Asia/Shanghai LANG=C.UTF-8
 RUN sed -i 's#http://archive.ubuntu.com#http://mirrors.tuna.tsinghua.edu.cn#; s#http://security.ubuntu.com#http://mirrors.tuna.tsinghua.edu.cn#' /etc/apt/sources.list.d/ubuntu.sources \
- && apt-get update && apt-get install -y --no-install-recommends openssh-server python3 procps iproute2 \
+ && apt-get update && apt-get install -y --no-install-recommends openssh-server python3 procps iproute2 ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/; s/^#\?PasswordAuthentication .*/PasswordAuthentication yes/; s/^AcceptEnv/#AcceptEnv/' /etc/ssh/sshd_config \
  && rm -f /etc/ssh/ssh_host_* && mkdir -p /opt/venv/bin && ln -s /usr/bin/python3 /opt/venv/bin/python

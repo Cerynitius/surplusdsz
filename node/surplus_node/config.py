@@ -66,6 +66,18 @@ class NodeSettings(BaseSettings):
     balloon_max_factor: float = 1.0     # borrowed threads <= this x guaranteed threads
     balloon_keep_threads: int = 2       # a lender always keeps this many of its own
     balloon_step: int = 4               # threads gained / returned per tick
+    balloon_hungry_pressure: float = 0.10   # borrow only while tasks wait for CPU >= this share of the time
+    balloon_borrower_weight: int = 30   # cpu.weight while borrowing (owners 100): owner wins a lent thread at once
+    # core scheduling (coresched.py): one cookie per instance, no two tenants on one core's hyperthreads
+    coresched_enabled: bool = True
+    coresched_interval_s: float = 2.0
+    # memory balloon (membal.py): lend spare host RAM to instances at their limit; revocable
+    membal_enabled: bool = True
+    membal_interval_s: float = 1.0
+    membal_step_gb: float = 2.0         # limit grows / shrinks by this much per tick
+    membal_max_factor: float = 1.0      # borrowed memory <= this x guaranteed memory
+    membal_max_loan_gb: float = 64.0    # and never more than this per instance
+    membal_margin_gb: float = 8.0       # kept free above the guard floor before lending
 
     model_config = SettingsConfigDict(env_prefix="SURPLUS_NODE_", env_file="/etc/surplus-node.env", extra="ignore")
 

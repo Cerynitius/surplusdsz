@@ -1,0 +1,57 @@
+#!/usr/sbin/nft -f
+# Tenant network isolation for surplus-node instances (containers on docker0 / br-*).
+# Own tables at priority -10: a drop here is final, whatever docker or tailscale put into
+# their iptables chains (tailscale's ts-forward ACCEPTs tailnet traffic before DOCKER-USER).
+#   * instance -> host (sshd, web, anything on the host's own addresses): replies only
+#   * instance -> private / tailnet / link-local / multicast addresses: dropped (DNS excepted)
+#   * instance <-> instance on the same bridge (layer 2, incl. ARP spoofing): dropped
+# Internet egress and inbound connections to published ports keep working.
+#   * LAN plain HTTP to the web (:3000) is redirected to nginx, which sends it to https
+table inet surplus_iso
+delete table inet surplus_iso
+table bridge surplus_iso
+delete table bridge surplus_iso
+
+table inet surplus_iso {
+    set private4 {
+        type ipv4_addr
+        flags interval
+        elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                     172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+    }
+
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname { "docker0" } ct state established,related accept
+        iifname "br-*" ct state established,related accept
+        iifname { "docker0" } counter drop comment "instance -> host"
+        iifname "br-*" counter drop comment "instance -> host"
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname { "docker0" } ct state established,related accept
+        iifname "br-*" ct state established,related accept
+        iifname { "docker0" } meta l4proto { udp, tcp } th dport 53 accept
+        iifname "br-*" meta l4proto { udp, tcp } th dport 53 accept
+        iifname { "docker0" } ip daddr @private4 counter drop comment "instance -> LAN / tailnet / other instances"
+        iifname "br-*" ip daddr @private4 counter drop comment "instance -> LAN / tailnet / other instances"
+        iifname { "docker0" } meta nfproto ipv6 counter drop
+        iifname "br-*" meta nfproto ipv6 counter drop
+    }
+
+    # web: plain HTTP to :3000 from anywhere but localhost / tailnet goes to nginx's
+    # redirect-to-https port (surplus-web-tls.conf); instances never get here (input drop)
+    chain web_prerouting {
+        type nat hook prerouting priority dstnat - 10; policy accept;
+        iifname != { "lo", "tailscale0" } tcp dport 3000 counter redirect to :3080
+    }
+}
+
+table bridge surplus_iso {
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        meta ibrname { "docker0" } counter drop comment "instance <-> instance, layer 2"
+        meta ibrname "br-*" counter drop comment "instance <-> instance, layer 2"
+    }
+}

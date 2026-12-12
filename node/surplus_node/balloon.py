@@ -1,23 +1,34 @@
-"""CPU balloon: lend idle threads to instances that are using all of theirs.
+"""CPU balloon (core scheduling): lend idle threads to instances that are starved of CPU.
 
 Every running instance keeps its guaranteed threads G (its allocation; billing
-only counts G). On top of that the balloon gives busy instances extra threads B:
+only counts G). On top of that the balloon gives starved instances extra threads B:
 
   lendable = host threads nobody was allocated
            + threads of instances that have been idle for a while
-             (the lender keeps `keep` threads of its own so its shell stays snappy)
+             (the lender keeps its first `keep` threads, rounded up to whole
+             physical cores, so its shell stays snappy)
 
   borrower = an instance using >= busy_frac of everything it has now (G + B)
+             AND whose tasks are queueing for CPU (cgroup cpu.pressure "some"
+             >= hungry_pressure). A job that already has one thread per CPU gains
+             nothing from more CPUs, so it is not given any.
 
-Each tick (a few seconds) a borrower grows by at most `step` threads, up to
-max_factor x |G|, preferring threads on its own NUMA node; a lent thread goes to
-one borrower at a time. A lender that wakes up gets its threads back in the same
-tick, and the node calls release() before it hands threads to a new instance, so
-a guaranteed thread is never shared for longer than one tick. Borrowers that no
-longer fill what they have give threads back a step at a time.
+Rules that keep tenants out of each other's way:
+  * Physical cores, not threads: lenders lend whole cores, borrowers take both
+    hyperthreads of a core together, and a borrower is never put on the SMT
+    sibling of a thread another tenant is actively using (that would slow the
+    owner of a guaranteed thread down by about a third).
+  * Same NUMA node first, unallocated threads before lent ones.
+  * While an instance holds borrowed threads its cgroup cpu.weight drops to
+    `borrower_weight`, so on a lent thread the owner wins at once (~80 % of the
+    thread) instead of sharing 50/50 until the next tick takes it back.
+  * A lender that wakes up gets its threads back in the same tick; the node
+    calls release() before it hands threads to a new instance.
+  * A borrower whose queue is gone and that leaves >= step threads unused gives a
+    step back each tick.
 
-The cpuset is applied with `docker update` and checked against the live cgroup
-every tick, so a start / resize that reset it is noticed and fixed.
+Cpusets are applied with `docker update` and checked against the live cgroup
+every tick, so a start / resize that reset them is noticed and fixed.
 """
 
 from __future__ import annotations
@@ -39,6 +50,7 @@ class Member:
     busy_cores: float                 # CPU time used per second, in threads (1.0 = one thread)
     idle_ticks: int                   # consecutive ticks below the idle threshold
     borrowed: list[int] = field(default_factory=list)
+    pressure: float | None = None     # share of time some task waited for CPU (0..1); None = unknown
 
 
 @dataclass
@@ -46,53 +58,104 @@ class Params:
     idle_ticks: int = 5               # ticks idle before an instance lends
     idle_cores: float = 0.2           # below this (threads busy) counts as idle
     wake_cores: float = 0.5           # a lender above this takes its threads back at once
-    busy_frac: float = 0.85           # borrower: busy >= this share of G + B
-    shrink_frac: float = 0.5          # borrower below this share of G + B gives a step back
+    busy_frac: float = 0.85           # borrower: busy >= this share of G + B ...
+    hungry_pressure: float = 0.10     # ... and tasks waited for CPU >= this share of the time
     max_factor: float = 1.0           # B <= max_factor * |G|
-    keep: int = 2                     # threads a lender never lends
+    keep: int = 2                     # threads a lender never lends (rounded up to whole cores)
     step: int = 4                     # threads gained / returned per tick
 
 
-def plan(members: list[Member], free: list[int], node_of, p: Params) -> dict[str, list[int]]:
-    """New borrowed set for every member (pure: no IO)."""
+def _identity_core(c: int) -> tuple[int, ...]:
+    return (c,)
+
+
+def kept_threads(guaranteed: list[int], keep: int, siblings) -> set[int]:
+    """The lender's first `keep` threads, rounded up to whole physical cores."""
+    kept: set[int] = set()
+    mine = set(guaranteed)
+    for c in sorted(guaranteed):
+        if len(kept) >= keep:
+            break
+        kept.update(t for t in siblings(c) if t in mine)
+    return kept
+
+
+def plan(members: list[Member], free: list[int], node_of, p: Params,
+         siblings=_identity_core) -> dict[str, list[int]]:
+    """New borrowed set for every member (pure: no IO).
+
+    `siblings(c)` gives every hardware thread of c's physical core (c included)."""
     by_id = {m.id: m for m in members}
+    free_set = set(free)
+    lending = {m.id for m in members if m.idle_ticks >= p.idle_ticks and m.busy_cores < p.wake_cores}
     # threads each idle lender offers; awake lenders offer nothing
     offered: dict[int, str] = {}
     for m in members:
-        if m.idle_ticks >= p.idle_ticks and m.busy_cores < p.wake_cores:
-            for c in sorted(m.guaranteed)[p.keep:]:
-                offered[c] = m.id
+        if m.id in lending:
+            kept = kept_threads(m.guaranteed, p.keep, siblings)
+            for c in m.guaranteed:
+                if c not in kept:
+                    offered[c] = m.id
     guaranteed_owner = {c: m.id for m in members for c in m.guaranteed}
+
+    def sibling_clash(c: int, mid: str) -> bool:
+        """c shares a physical core with a thread another tenant uses as its own right now."""
+        for s in siblings(c):
+            owner = guaranteed_owner.get(s)
+            if s != c and owner is not None and owner != mid and offered.get(s) != owner:
+                return True
+        return False
+
+    def is_hungry(m: Member, have: int) -> bool:
+        if m.busy_cores < p.busy_frac * have:
+            return False
+        return m.pressure is None or m.pressure >= p.hungry_pressure
 
     new: dict[str, list[int]] = {}
     taken: set[int] = set()
-    # 1. keep what is still lendable, drop what its owner wants back or that became someone's G
+    # 1. keep what is still lendable, drop what its owner wants back, what became someone's G,
+    #    and what now sits next to another tenant's busy thread
     for m in members:
         keep = [c for c in m.borrowed
                 if c not in taken and c not in m.guaranteed
-                and (c in free or offered.get(c) not in (None, m.id))]
-        # a borrower that no longer fills what it has returns a step
+                and (c in free_set or offered.get(c) not in (None, m.id))
+                and not sibling_clash(c, m.id)]
+        # a borrower with no queue left and >= step threads unused returns a step, whole cores last-in first
         have = len(m.guaranteed) + len(keep)
-        if keep and m.busy_cores < p.shrink_frac * have:
+        calm = m.pressure is not None and m.pressure < p.hungry_pressure / 2
+        if keep and (have - m.busy_cores >= p.step) and (calm or m.busy_cores < 0.5 * have):
+            keep.sort(key=lambda c: (min(siblings(c)), c))      # drop whole cores
             keep = keep[:-p.step] if len(keep) > p.step else []
         new[m.id] = keep
         taken.update(keep)
 
-    # 2. hand out more to members filling everything they have, hungriest first
+    # 2. hand out more to starved members, most starved first
     hungry = sorted(
-        (m for m in members
-         if m.busy_cores >= p.busy_frac * (len(m.guaranteed) + len(new[m.id]))),
-        key=lambda m: -(m.busy_cores / max(1, len(m.guaranteed) + len(new[m.id]))))
-    pool = [c for c in sorted(set(free) | set(offered)) if c not in taken]
+        (m for m in members if is_hungry(m, len(m.guaranteed) + len(new[m.id]))),
+        key=lambda m: (-(m.pressure or 0.0), -(m.busy_cores / max(1, len(m.guaranteed) + len(new[m.id])))))
+    pool = {c for c in free_set | set(offered) if c not in taken}
     for m in hungry:
         room = int(p.max_factor * len(m.guaranteed)) - len(new[m.id])
         want = min(p.step, room)
         if want <= 0:
             continue
         home = {node_of(c) for c in m.guaranteed}
-        # free threads before lent ones, own NUMA node before others
-        cands = sorted((c for c in pool if c not in taken and guaranteed_owner.get(c) != m.id),
-                       key=lambda c: (c not in free, node_of(c) not in home, c))
+        mine = set(m.guaranteed) | set(new[m.id])
+
+        def pair_class(c: int) -> int:
+            sib = [s for s in siblings(c) if s != c]
+            if all(s in mine for s in sib):
+                return 0          # completes a core this instance already has
+            if all(s in mine or (s in pool and s not in taken) for s in sib):
+                return 1          # whole free core
+            return 2              # sibling is someone's idle (lent) thread or a host thread
+
+        cands = [c for c in pool
+                 if c not in taken and guaranteed_owner.get(c) != m.id and not sibling_clash(c, m.id)]
+        # unallocated before lent (lent ones are revocable), own NUMA node first,
+        # then whole cores, keeping the two threads of a core next to each other
+        cands.sort(key=lambda c: (c not in free_set, node_of(c) not in home, pair_class(c),
+                                  min(siblings(c)), c))
         got = cands[:want]
         new[m.id] = new[m.id] + got
         taken.update(got)
@@ -105,19 +168,37 @@ def _scope(cid: str) -> Path | None:
     return None
 
 
+def _pressure_total(path: Path) -> int | None:
+    """Cumulative 'some' stall time (µs) from a cgroup *.pressure file."""
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith("some"):
+                return int(line.rsplit("total=", 1)[1])
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
+
+
 class Balloon:
     def __init__(self, manager, settings):
         self.manager = manager
         self.s = settings
         self.p = Params(idle_ticks=settings.balloon_idle_ticks, max_factor=settings.balloon_max_factor,
-                        keep=settings.balloon_keep_threads, step=settings.balloon_step)
+                        keep=settings.balloon_keep_threads, step=settings.balloon_step,
+                        hungry_pressure=settings.balloon_hungry_pressure)
         self.lock = threading.Lock()
         self.borrowed: dict[str, list[int]] = {}
         self.idle: dict[str, int] = {}
         self.busy: dict[str, float] = {}
-        self._cpu: dict[str, tuple[float, int]] = {}      # iid -> (ts, usage_usec)
+        self.pressure: dict[str, float | None] = {}
+        self._cpu: dict[str, tuple[float, int, int | None]] = {}   # iid -> (ts, usage_usec, psi_some_usec)
         self._scopes: dict[str, Path] = {}
+        self._sib: dict[int, tuple[int, ...]] = {
+            t: tuple(c.threads) for cores in manager.topo.nodes.values() for c in cores for t in c.threads}
         self._stop = threading.Event()
+
+    def siblings(self, c: int) -> tuple[int, ...]:
+        return self._sib.get(c, (c,))
 
     def start(self) -> None:
         if self.s.balloon_enabled:
@@ -140,33 +221,48 @@ class Balloon:
                 self._scopes[iid] = p
         return p
 
-    def _busy_cores(self, iid: str, scope: Path) -> float | None:
+    def _measure(self, iid: str, scope: Path) -> tuple[float | None, float | None]:
+        """(busy threads, share of time some task waited for CPU) since the last tick."""
         try:
             usec = int(next(l.split()[1] for l in (scope / "cpu.stat").read_text().splitlines()
                             if l.startswith("usage_usec")))
         except (OSError, StopIteration, ValueError):
-            return None
+            return None, None
+        stall = _pressure_total(scope / "cpu.pressure")
         now = time.time()
         last = self._cpu.get(iid)
-        self._cpu[iid] = (now, usec)
+        self._cpu[iid] = (now, usec, stall)
         if not last or now <= last[0]:
-            return None
-        return (usec - last[1]) / 1e6 / (now - last[0])
+            return None, None
+        dt = now - last[0]
+        busy = (usec - last[1]) / 1e6 / dt
+        pres = None
+        if stall is not None and last[2] is not None:
+            pres = min(1.0, max(0.0, (stall - last[2]) / 1e6 / dt))
+        return busy, pres
 
     # ---- control ------------------------------------------------------------
-    def _apply(self, scope: Path | None, container: str, cpus: list[int]) -> None:
+    def _apply(self, scope: Path | None, container: str, cpus: list[int], borrowing: bool) -> None:
         want = format_cpulist(sorted(cpus))
         try:
             live = (scope / "cpuset.cpus").read_text().strip() if scope else None
         except OSError:
             live = None
-        if live is not None and parse_cpulist(live) == sorted(cpus):
-            return
-        docker_ops.docker("update", "--cpuset-cpus", want, container, timeout=30)
+        if live is None or parse_cpulist(live) != sorted(cpus):
+            docker_ops.docker("update", "--cpuset-cpus", want, container, timeout=30)
+        if scope is not None:
+            weight = str(self.s.balloon_borrower_weight if borrowing else 100)
+            f = scope / "cpu.weight"
+            try:
+                if f.read_text().strip() != weight:
+                    f.write_text(weight)
+            except OSError:
+                pass
 
     def release(self, cpus: list[int]) -> None:
-        """Take these threads back from every borrower now (called before they are allocated)."""
-        cpus = set(cpus)
+        """Take these threads (and their SMT siblings) back from every borrower now
+        (called before they are allocated)."""
+        cpus = {s for c in cpus for s in self.siblings(c)}
         with self.lock:
             for inst in self.manager.state.list():
                 b = self.borrowed.get(inst.id)
@@ -175,7 +271,7 @@ class Balloon:
                 self.borrowed[inst.id] = [c for c in b if c not in cpus]
                 try:
                     self._apply(self._scopes.get(inst.id), inst.container,
-                                inst.alloc["cpus"] + self.borrowed[inst.id])
+                                inst.alloc["cpus"] + self.borrowed[inst.id], bool(self.borrowed[inst.id]))
                 except docker_ops.DockerError:
                     pass
 
@@ -186,25 +282,29 @@ class Balloon:
             for inst in running:
                 scope = self._scope_of(inst.id, inst.container)
                 scopes[inst.id] = scope
-                busy = self._busy_cores(inst.id, scope) if scope else None
+                busy, pres = self._measure(inst.id, scope) if scope else (None, None)
                 if busy is None:
-                    busy = self.busy.get(inst.id, 0.0)
+                    busy, pres = self.busy.get(inst.id, 0.0), self.pressure.get(inst.id)
                 self.busy[inst.id] = busy
+                self.pressure[inst.id] = pres
                 self.idle[inst.id] = self.idle.get(inst.id, 0) + 1 if busy < self.p.idle_cores else 0
                 members.append(Member(inst.id, list(inst.alloc["cpus"]), busy, self.idle[inst.id],
-                                      list(self.borrowed.get(inst.id, []))))
+                                      list(self.borrowed.get(inst.id, [])), pres))
             ids = {m.id for m in members}
-            for d in (self.borrowed, self.idle, self.busy, self._cpu, self._scopes):
+            for d in (self.borrowed, self.idle, self.busy, self.pressure, self._cpu, self._scopes):
                 for k in [k for k in d if k not in ids]:
                     d.pop(k, None)
             allocated = {c for m in members for c in m.guaranteed}
             free = [c for c in self.manager.alloc.cpu_allocatable if c not in allocated]
-            new = plan(members, free, self.manager.topo.node_of, self.p)
+            new = plan(members, free, self.manager.topo.node_of, self.p, self.siblings)
             for inst in running:
                 b = new.get(inst.id, [])
+                if bool(b) != bool(self.borrowed.get(inst.id)):
+                    self.manager.state.event(inst.id, "balloon_cpu",
+                                             f"borrowing {len(b)} threads" if b else "returned all borrowed threads")
                 self.borrowed[inst.id] = b
                 try:
-                    self._apply(scopes[inst.id], inst.container, list(inst.alloc["cpus"]) + b)
+                    self._apply(scopes[inst.id], inst.container, list(inst.alloc["cpus"]) + b, bool(b))
                 except docker_ops.DockerError as e:
                     self.manager.state.event(inst.id, "balloon_apply_failed", str(e)[:300])
 
@@ -219,5 +319,7 @@ class Balloon:
                 mine = set(inst.alloc["cpus"])
         if mine:
             lent = sum(1 for other, cs in self.borrowed.items() if other != iid for c in cs if c in mine)
+        pres = self.pressure.get(iid)
         return {"borrowed_threads": len(b), "lent_threads": lent,
-                "busy_threads": round(self.busy.get(iid, 0.0), 2)}
+                "busy_threads": round(self.busy.get(iid, 0.0), 2),
+                "cpu_wait_pct": None if pres is None else round(100 * pres, 1)}

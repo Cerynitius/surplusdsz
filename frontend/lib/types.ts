@@ -212,7 +212,16 @@ export type Instance = {
   access: "owner" | "shared";
   owner_name: string | null;
   stop_at: string | null;
-  balloon: { borrowed_threads: number; lent_threads: number; busy_threads: number } | null;
+  balloon: {
+    borrowed_threads: number;
+    lent_threads: number;
+    busy_threads: number;
+    cpu_wait_pct?: number | null;
+    mem_guaranteed_gb?: number;
+    mem_limit_gb?: number;
+    mem_borrowed_gb?: number;
+    mem_used_gb?: number;
+  } | null;
 };
 
 export type BaseImage = { tag: string; size_gb: number; created: string | null; title: string | null; default: boolean };

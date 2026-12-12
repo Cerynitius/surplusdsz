@@ -178,3 +178,22 @@ def test_old_quarter_allocation_still_loads():
     assert a.gpus[0].frac == 0.25
     u = mk().gpu_usage([a])["GPU-0"]
     assert u["mem_mib"] == 3712 + 384 and u["sm_pct"] == 25 and u["tenants"] == 1
+
+
+def test_tenants_never_share_a_physical_core():
+    al = mk()
+    allocs = []
+    for n in (3, 1, 5, 2, 1):
+        allocs.append(al.allocate(Spec(n, 4), allocs))
+    for a in allocs:
+        assert all((c + 44) % 88 in a.cpus for c in a.cpus)      # every core complete
+    cores = [{c % 44 for c in a.cpus} for a in allocs]
+    assert sum(len(c) for c in cores) == len(set().union(*cores))  # no core in two instances
+    assert len(allocs[0].cpus) == 4 and len(allocs[1].cpus) == 2   # odd requests rounded up
+
+
+def test_restart_keeps_only_whole_cores_of_the_old_allocation():
+    al = mk()
+    a = al.allocate(Spec(4, 4), [])
+    again = al.allocate(Spec(4, 4), [], prefer=a)
+    assert again.cpus == a.cpus

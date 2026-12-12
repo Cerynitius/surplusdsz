@@ -46,6 +46,14 @@ def _to_gb(s: str) -> float:
     return v * mult / 1024**3
 
 
+def _pct(v: str | None) -> float:
+    """docker stats percentage; '--' while a container is starting or being removed."""
+    try:
+        return float((v or "0").rstrip("%") or 0)
+    except ValueError:
+        return 0.0
+
+
 def pid_container(pid: int) -> str | None:
     try:
         m = CGROUP_RE.search(Path(f"/proc/{pid}/cgroup").read_text())
@@ -70,7 +78,7 @@ def sample_all() -> dict[str, dict]:
         iid = ids[cid]
         by_name[d.get("Name")] = iid
         out[iid] = {
-            "cpu_pct": float(d.get("CPUPerc", "0%").rstrip("%") or 0),
+            "cpu_pct": _pct(d.get("CPUPerc")),
             "mem_gb": _to_gb(d.get("MemUsage", "0B / 0B").split("/")[0]),
             "gpu_mem": {}, "gpu_sm_pct": 0.0,
         }

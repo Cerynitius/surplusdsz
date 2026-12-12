@@ -14,6 +14,8 @@ from surplus_node.config import get_settings
 from surplus_node.manager import InstanceError, Manager
 from surplus_node.balloon import Balloon
 from surplus_node.guard import Guard
+from surplus_node.membal import MemBalloon
+from surplus_node.coresched import CoreSched
 from surplus_node.monitor import Monitor
 from surplus_node.state import State
 from surplus_node.topology import read_topology
@@ -28,6 +30,10 @@ monitor = Monitor(manager, settings.sample_interval_s, settings.gpu_overuse_fact
 guard = Guard(manager, monitor, settings)
 balloon = Balloon(manager, settings)
 manager.balloon = balloon
+membal = MemBalloon(manager, settings, guard.floor_gb)
+manager.membal = membal
+guard.membal = membal
+coresched = CoreSched(manager, settings)
 
 
 @asynccontextmanager
@@ -37,6 +43,8 @@ async def lifespan(_app: FastAPI):
     monitor.start()
     guard.start()
     balloon.start()
+    membal.start()
+    coresched.start()
     yield
 
 
@@ -88,6 +96,14 @@ class StartIn(BaseModel):
     gpu_mode: str = Field("normal", pattern="^(normal|none)$")
 
 
+def _balloon_view(iid: str) -> dict | None:
+    """CPU and memory balloon state of a running instance."""
+    cpu, mem = balloon.view(iid), membal.view(iid)
+    if cpu is None and mem is None:
+        return None
+    return {**(cpu or {"borrowed_threads": 0, "lent_threads": 0, "busy_threads": 0.0}), **(mem or {})}
+
+
 def _view(inst) -> dict:
     used, size = disks.usage_gb(settings.data_root, inst.id)
     return {
@@ -96,7 +112,7 @@ def _view(inst) -> dict:
         "note": inst.note, "created_at": inst.created_at, "started_at": inst.started_at,
         "data_disk": {"used_gb": round(used, 2), "size_gb": round(size, 2)},
         "usage": monitor.summary(inst.id),
-        "balloon": balloon.view(inst.id) if inst.running else None,
+        "balloon": _balloon_view(inst.id) if inst.running else None,
     }
 
 

@@ -15,6 +15,6 @@ rsync -a --exclude __pycache__ --exclude '*.db' "$ROOT/backend/app" "$ROOT/backe
 rsync -a "$ROOT/frontend/.next/standalone/" "$OUT/web/"
 rsync -a "$ROOT/frontend/.next/static/" "$OUT/web/.next/static/"
 [ -d "$ROOT/frontend/public" ] && rsync -a "$ROOT/frontend/public/" "$OUT/web/public/"
-cp "$ROOT"/deploy/*.service "$ROOT"/deploy/install-platform.sh "$ROOT"/deploy/register-node.py "$ROOT"/deploy/encrypted_login.py "$OUT/deploy/"
+cp "$ROOT"/deploy/*.service "$ROOT"/deploy/surplus-netiso.nft "$ROOT"/deploy/surplus-web-tls.conf "$ROOT"/deploy/install-platform.sh "$ROOT"/deploy/register-node.py "$ROOT"/deploy/encrypted_login.py "$OUT/deploy/"
 tar -C "$ROOT/dist" -czf "$ROOT/dist/surplus-platform.tgz" surplus-platform
 du -sh "$ROOT/dist/surplus-platform.tgz"
