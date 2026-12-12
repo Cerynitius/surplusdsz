@@ -1,0 +1,180 @@
+"""Allocator tests on a synthetic copy of the E5 box: 2 sockets x 22 cores x 2 threads,
+GPUs on socket 0."""
+
+import pytest
+
+from surplus_node.allocator import AllocationError, Allocator, GpuRequest, Spec, slice_limits
+from surplus_node.topology import Core, Gpu, Topology
+
+
+def e5(gpus: int = 2) -> Topology:
+    t = Topology(cpu_model="E5-2696 v4", mem_total_gb=247.0)
+    for node in (0, 1):
+        base = node * 22
+        t.nodes[node] = [Core(node, [base + i, base + i + 44]) for i in range(22)]
+    t.gpus = [Gpu(i, f"GPU-{i}", "Tesla V100-SXM2-16GB", f"0000:0{2+i}:00.0", 16384, 0) for i in range(gpus)]
+    return t
+
+
+def mk(t=None) -> Allocator:
+    return Allocator(t or e5(), {0, 44, 22, 66}, 16, 4, 384)
+
+
+def test_slice_limits():
+    assert slice_limits(16384, 4, 4, 384) == (None, None)
+    mem, sm = slice_limits(16384, 1, 4, 384)
+    assert sm == 25 and mem == (16384 - 4 * 384) // 4
+    assert slice_limits(16384, 2, 4, 384)[1] == 50
+
+
+def test_gpu_instance_stays_on_gpu_socket_and_takes_whole_cores():
+    a = mk().allocate(Spec(8, 32, GpuRequest(1, 1)), [])
+    assert all(c < 22 or 44 <= c < 66 for c in a.cpus)       # node 0
+    assert a.mems == [0]
+    assert len(a.cpus) == 8
+    cores = {c % 44 for c in a.cpus}
+    assert len(cores) == 4                                    # 4 physical cores x 2 threads
+    assert a.gpus[0].mem_limit_mib == 3712 and a.gpus[0].sm_limit_pct == 25 and a.gpus[0].frac == 0.25
+
+
+def test_cpu_only_prefers_non_gpu_socket():
+    a = mk().allocate(Spec(16, 32), [])
+    assert a.mems == [1]
+    assert not a.gpus
+
+
+def test_best_fit_keeps_whole_card_free():
+    al = mk()
+    first = al.allocate(Spec(4, 8, GpuRequest(1, 1)), [])
+    second = al.allocate(Spec(4, 8, GpuRequest(1, 2)), [first])
+    assert second.gpus[0].uuid == first.gpus[0].uuid          # packs onto the same card
+    whole = al.allocate(Spec(4, 8, GpuRequest(1, 4)), [first, second])
+    assert whole.gpus[0].uuid != first.gpus[0].uuid and whole.gpus[0].mem_limit_mib is None
+
+
+def test_gpu_exhaustion():
+    al = mk(e5(1))
+    a = al.allocate(Spec(4, 8, GpuRequest(1, 4)), [])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(4, 8, GpuRequest(1, 1)), [a])
+
+
+def test_memory_cap():
+    al = mk()
+    a = al.allocate(Spec(4, 200), [])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(4, 40), [a])                        # 247-16 = 231 allocatable
+
+
+def test_cpu_spills_across_sockets_and_no_overlap():
+    al = mk()
+    a = al.allocate(Spec(60, 64), [])
+    b = al.allocate(Spec(24, 64), [a])
+    assert not set(a.cpus) & set(b.cpus)
+    assert not ({0, 44, 22, 66} & (set(a.cpus) | set(b.cpus)))
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1), [a, b])                      # 84 allocatable, all used
+
+
+def test_sticky_prefers_previous_gpu_and_cpus():
+    al = mk()
+    a = al.allocate(Spec(4, 8, GpuRequest(1, 1)), [])
+    other = al.allocate(Spec(4, 8, GpuRequest(1, 4)), [a])
+    again = al.allocate(Spec(4, 8, GpuRequest(1, 1)), [other], prefer=a)
+    assert again.gpus[0].uuid == a.gpus[0].uuid and again.cpus == a.cpus
+
+
+def test_multi_gpu_needs_whole_cards():
+    al = mk()
+    part = al.allocate(Spec(2, 4, GpuRequest(1, 1)), [])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(8, 32, GpuRequest(2, 4)), [part])
+    two = al.allocate(Spec(8, 32, GpuRequest(2, 4)), [])
+    assert len(two.gpus) == 2 and all(g.mem_limit_mib is None for g in two.gpus)
+
+
+def free_slice(mem, sm=0):
+    return GpuRequest(1, mem_mib=mem, sm_pct=sm)
+
+
+def test_free_size_slice_limits_and_frac():
+    a = mk().allocate(Spec(4, 8, free_slice(5000, 40)), [])
+    g = a.gpus[0]
+    assert (g.mem_limit_mib, g.sm_limit_pct) == (5000, 40)
+    assert g.frac == 0.4                         # SM share is the larger part
+    b = mk().allocate(Spec(4, 8, free_slice(6000)), [])
+    # SM follows memory when not given: (6000 + 384) / 16384 = 39 %
+    assert b.gpus[0].sm_limit_pct == 39 and b.gpus[0].frac == 0.39   # max(6384/16384, 39 %)
+
+
+def test_free_size_packs_until_memory_runs_out():
+    al = mk(e5(1))
+    allocs = []
+    for _ in range(3):
+        allocs.append(al.allocate(Spec(1, 1, free_slice(4500, 20)), allocs))
+    # 3 x (4500 + 384) = 14652; a 4th slice needs 4500 + 384 more than the 1732 left
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(4500, 20)), allocs)
+    small = al.allocate(Spec(1, 1, free_slice(1300, 20)), allocs)
+    assert small.gpus[0].mem_limit_mib == 1300
+    free = al.gpu_free(al.topo.gpus[0], al.gpu_usage(allocs + [small])[al.topo.gpus[0].uuid])
+    # 16384 - 3 x 4884 - 1684 = 48 MiB left, less than one more context reserve
+    assert free["mem_mib"] == 0 and free["sm_pct"] == 20
+
+
+def test_free_size_sm_runs_out():
+    al = mk(e5(1))
+    a = al.allocate(Spec(1, 1, free_slice(2000, 70)), [])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(2000, 40)), [a])
+    al.allocate(Spec(1, 1, free_slice(2000, 30)), [a])
+
+
+def test_free_size_bounds():
+    al = mk()
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(512)), [])        # under 1 GiB
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(2000, 5)), [])    # under 10 %
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(16200, 50)), [])  # more than a card
+    whole = al.allocate(Spec(1, 1, free_slice(16000, 100)), [])
+    assert whole.gpus[0].mem_limit_mib is None and whole.gpus[0].frac == 1.0
+
+
+def test_whole_card_needs_empty_card_and_blocks_slices():
+    al = mk(e5(1))
+    part = al.allocate(Spec(1, 1, free_slice(1024, 10)), [])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, GpuRequest(1)), [part])      # count 1, no size = whole card
+    whole = al.allocate(Spec(1, 1, GpuRequest(1)), [])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(1024, 10)), [whole])
+
+
+def test_best_fit_packs_slices_on_one_card():
+    al = mk()
+    a = al.allocate(Spec(1, 1, free_slice(3000, 20)), [])
+    b = al.allocate(Spec(1, 1, free_slice(3000, 20)), [a])
+    assert a.gpus[0].uuid == b.gpus[0].uuid
+    whole = al.allocate(Spec(1, 1, GpuRequest(1)), [a, b])
+    assert whole.gpus[0].uuid != a.gpus[0].uuid
+
+
+def test_tenant_cap():
+    al = Allocator(e5(1), set(), 16, 4, 384, gpu_max_tenants=3)
+    allocs = []
+    for _ in range(3):
+        allocs.append(al.allocate(Spec(1, 1, free_slice(1024, 10)), allocs))
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(1, 1, free_slice(1024, 10)), allocs)
+
+
+def test_old_quarter_allocation_still_loads():
+    from surplus_node.allocator import Allocation
+    old = {"cpus": [1], "mems": [0], "mem_gb": 1,
+           "gpus": [{"uuid": "GPU-0", "index": 0, "share": 1, "mem_limit_mib": 3712, "sm_limit_pct": 25}]}
+    a = Allocation.from_dict(old)
+    assert a.gpus[0].frac == 0.25
+    u = mk().gpu_usage([a])["GPU-0"]
+    assert u["mem_mib"] == 3712 + 384 and u["sm_pct"] == 25 and u["tenants"] == 1

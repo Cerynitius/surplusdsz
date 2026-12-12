@@ -7,6 +7,7 @@ from app.api.v1.router import api_router
 from app.bootstrap import bootstrap, ensure_overlap_constraint, ensure_user_profile_columns
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine
+from app.services import metering
 from app import models as _models  # noqa: F401  register metadata
 
 
@@ -20,7 +21,9 @@ async def lifespan(_app: FastAPI):
         bootstrap(db)
     finally:
         db.close()
+    stop_metering = metering.start_background()
     yield
+    stop_metering.set()
 
 
 settings = get_settings()

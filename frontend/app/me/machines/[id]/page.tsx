@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { MachineForm } from "@/components/machine-form";
+import { NodeConfigForm } from "@/components/node-config-form";
 import { api } from "@/lib/api";
 import type { MachineDetail } from "@/lib/types";
 
@@ -24,6 +25,7 @@ export default function EditMachinePage() {
     <div>
       <h1 className="mb-6 text-xl font-semibold">{machine.name}</h1>
       <MachineForm machineId={machine.id} initial={machine} initialWindows={machine.windows} />
+      <NodeConfigForm machineId={machine.id} />
     </div>
   );
 }

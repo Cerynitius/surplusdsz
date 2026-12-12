@@ -127,6 +127,10 @@ class MachinePublic(BaseModel):
     has_cuda: bool = False
     created_at: ISODateTime
     next_gap: ISODateTime | None = None
+    on_demand: bool = False
+    price_cpu: float | None = None
+    price_mem: float | None = None
+    price_gpu: float | None = None
 
     model_config = {"from_attributes": True}
 

@@ -1,0 +1,237 @@
+"""HTTP API of the node agent. The platform is its only client."""
+
+from __future__ import annotations
+
+import hmac
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from surplus_node.allocator import Allocation, Spec, slice_limits
+from surplus_node.config import get_settings
+from surplus_node.manager import InstanceError, Manager
+from surplus_node.balloon import Balloon
+from surplus_node.guard import Guard
+from surplus_node.monitor import Monitor
+from surplus_node.state import State
+from surplus_node.topology import read_topology
+from surplus_node import disks
+
+settings = get_settings()
+state = State(settings.state_db)
+topo = read_topology()
+manager = Manager(settings, topo, state)
+monitor = Monitor(manager, settings.sample_interval_s, settings.gpu_overuse_factor,
+                  settings.gpu_overuse_slack_mib, settings.gpu_overuse_strikes)
+guard = Guard(manager, monitor, settings)
+balloon = Balloon(manager, settings)
+manager.balloon = balloon
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    manager.remount_all()
+    manager.reconcile()
+    monitor.start()
+    guard.start()
+    balloon.start()
+    yield
+
+
+app = FastAPI(title="surplus-node", lifespan=lifespan)
+
+
+def auth(authorization: str = Header(default="")) -> None:
+    token = authorization.removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(token, settings.token):
+        raise HTTPException(401, "bad token")
+
+
+@app.exception_handler(InstanceError)
+async def _instance_error(_req: Request, e: InstanceError):
+    return JSONResponse({"detail": str(e)}, status_code=e.status)
+
+
+class GpuIn(BaseModel):
+    count: int = Field(0, ge=0, le=16)
+    mem_mib: int = Field(0, ge=0, le=1_000_000)   # 0 = whole card
+    sm_pct: int = Field(0, ge=0, le=100)           # 0 = in proportion to memory
+    share: int = Field(0, ge=0, le=64)             # legacy n/gpu_slices
+    frac: float = Field(0, ge=0, le=16)            # ignored on input, recomputed
+
+
+class SpecIn(BaseModel):
+    cpus: int = Field(ge=1, le=512)
+    mem_gb: int = Field(ge=1, le=4096)
+    gpu: GpuIn = GpuIn()
+    disk_gb: int = Field(50, ge=1, le=10000)
+    image: str = ""
+
+
+class CreateIn(BaseModel):
+    id: str = Field(min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9-]+$")
+    name: str = Field(min_length=1, max_length=60)
+    spec: SpecIn
+    password: str | None = Field(None, min_length=8, max_length=64)
+    ssh_pubkey: str | None = Field(None, max_length=4000)
+    start: bool = True
+
+
+class ImageIn(BaseModel):
+    id: str = Field(min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9-]+$")
+    instance_id: str = Field(min_length=8, max_length=64, pattern=r"^[a-zA-Z0-9-]+$")
+
+
+class StartIn(BaseModel):
+    gpu_mode: str = Field("normal", pattern="^(normal|none)$")
+
+
+def _view(inst) -> dict:
+    used, size = disks.usage_gb(settings.data_root, inst.id)
+    return {
+        "id": inst.id, "name": inst.name, "spec": inst.spec, "running": inst.running,
+        "gpu_mode": inst.gpu_mode, "alloc": inst.alloc, "ports": inst.ports, "password": inst.password,
+        "note": inst.note, "created_at": inst.created_at, "started_at": inst.started_at,
+        "data_disk": {"used_gb": round(used, 2), "size_gb": round(size, 2)},
+        "usage": monitor.summary(inst.id),
+        "balloon": balloon.view(inst.id) if inst.running else None,
+    }
+
+
+@app.get("/v1/node", dependencies=[Depends(auth)])
+def node():
+    u = manager.alloc.usage(manager.running_allocs())
+    gpus = []
+    for g in topo.gpus:
+        used = u["gpu_used"][g.uuid]
+        free = manager.alloc.gpu_free(g, used)
+        gpus.append({
+            "index": g.index, "uuid": g.uuid, "name": g.name, "memory_mib": g.memory_mib,
+            "numa_node": g.numa_node, "tenants": used["tenants"], "used_frac": used["frac"],
+            "whole_taken": used["whole"], "free_mem_mib": free["mem_mib"], "free_sm_pct": free["sm_pct"],
+            "whole_card_free": free["whole_card"],
+        })
+    # presets the UI offers next to free-form sizes
+    shares = []
+    mem0 = topo.gpus[0].memory_mib if topo.gpus else 0
+    for share in [s for s in range(1, settings.gpu_slices + 1) if settings.gpu_slices % s == 0]:
+        mem, sm = slice_limits(mem0, share, settings.gpu_slices, settings.gpu_ctx_mib)
+        shares.append({"share": share, "of": settings.gpu_slices,
+                       "mem_mib": mem if mem is not None else mem0, "sm_pct": sm if sm is not None else 100,
+                       "whole": mem is None})
+    limits = {"min_mem_mib": settings.gpu_min_mem_mib, "min_sm_pct": settings.gpu_min_sm_pct,
+              "max_mem_mib": mem0 - settings.gpu_ctx_mib, "ctx_mib": settings.gpu_ctx_mib,
+              "max_tenants": settings.gpu_max_tenants}
+    return {
+        "cpu_model": topo.cpu_model,
+        "numa_nodes": {n: sum(len(c.threads) for c in cores) for n, cores in topo.nodes.items()},
+        "capacity": u, "gpus": gpus, "gpu_shares": shares, "gpu_limits": limits,
+        "instances": {"total": len(state.list()), "running": sum(1 for i in state.list() if i.running)},
+    }
+
+
+@app.get("/v1/instances", dependencies=[Depends(auth)])
+def list_instances():
+    return [_view(i) for i in state.list()]
+
+
+@app.get("/v1/instances/{iid}", dependencies=[Depends(auth)])
+def get_instance(iid: str):
+    inst = state.get(iid)
+    if not inst:
+        raise HTTPException(404, "实例不存在")
+    return _view(inst)
+
+
+@app.post("/v1/instances", dependencies=[Depends(auth)])
+def create_instance(body: CreateIn):
+    inst = manager.create(body.id, body.name, Spec.from_dict(body.spec.model_dump()),
+                          body.password, body.ssh_pubkey, body.start)
+    return _view(inst)
+
+
+@app.post("/v1/instances/{iid}/start", dependencies=[Depends(auth)])
+def start_instance(iid: str, body: StartIn = StartIn()):
+    return _view(manager.start(iid, body.gpu_mode))
+
+
+@app.post("/v1/instances/{iid}/stop", dependencies=[Depends(auth)])
+def stop_instance(iid: str):
+    return _view(manager.stop(iid))
+
+
+@app.put("/v1/instances/{iid}/spec", dependencies=[Depends(auth)])
+def resize_instance(iid: str, body: SpecIn):
+    return _view(manager.resize(iid, Spec.from_dict(body.model_dump())))
+
+
+@app.delete("/v1/instances/{iid}", dependencies=[Depends(auth)])
+def delete_instance(iid: str):
+    manager.delete(iid)
+    return {"ok": True}
+
+
+@app.get("/v1/instances/{iid}/events", dependencies=[Depends(auth)])
+def instance_events(iid: str):
+    return state.events(iid)
+
+
+@app.get("/v1/metrics", dependencies=[Depends(auth)])
+def metrics():
+    """Running instances with their current allocation and usage; the platform meters from this."""
+    return [
+        {"id": i.id, "running": i.running, "gpu_mode": i.gpu_mode, "started_at": i.started_at,
+         "alloc": i.alloc, "usage": monitor.summary(i.id, 900)}
+        for i in state.list()
+    ]
+
+
+@app.get("/v1/instances/{iid}/series", dependencies=[Depends(auth)])
+def instance_series(iid: str, window_s: int = 3600, points: int = 120):
+    if not state.get(iid):
+        raise HTTPException(404, "实例不存在")
+    return monitor.series(iid, max(60, min(window_s, 6 * 3600)), max(10, min(points, 600)))
+
+
+# ---- images -------------------------------------------------------------------
+@app.get("/v1/images", dependencies=[Depends(auth)])
+def list_images():
+    """Base images offered on this machine, and the images saved from instances."""
+    return {"default": settings.default_image, "base": manager.base_images(), "saved": state.image_list()}
+
+
+@app.post("/v1/images", dependencies=[Depends(auth)])
+def save_image(body: ImageIn):
+    return manager.save_image(body.id, body.instance_id)
+
+
+@app.get("/v1/images/{image_id}", dependencies=[Depends(auth)])
+def get_image(image_id: str):
+    img = state.image_get(image_id)
+    if not img:
+        raise HTTPException(404, "镜像不存在")
+    return img
+
+
+@app.delete("/v1/images/{image_id}", dependencies=[Depends(auth)])
+def delete_image(image_id: str):
+    manager.delete_image(image_id)
+    return {"ok": True}
+
+
+@app.get("/v1/guard", dependencies=[Depends(auth)])
+def guard_status():
+    """Memory headroom and the order instances would be stopped in if it runs out."""
+    import time as _t
+    from surplus_node.guard import meminfo, psi_full_avg10
+    avail, total = meminfo()
+    return {"mem_available_gb": round(avail, 1), "mem_total_gb": round(total, 1),
+            "floor_gb": round(guard.floor_gb(total), 1), "psi_full_avg10": psi_full_avg10(),
+            "strikes": guard.strikes, "stop_order": guard.shed_order(_t.time())}
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}

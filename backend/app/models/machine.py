@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -34,6 +34,16 @@ class Machine(Base):
     has_python: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     has_conda: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     has_cuda: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # On-demand instances: the machine runs surplus-node and hands out containers.
+    on_demand: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    node_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    node_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # addresses members use to reach instance ports, comma separated (LAN IP, tailnet name ...)
+    connect_hosts: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # credits per hour: per CPU thread, per GB RAM, per whole GPU (slices pay pro rata)
+    price_cpu: Mapped[float] = mapped_column(Float, default=0.02, server_default="0.02")
+    price_mem: Mapped[float] = mapped_column(Float, default=0.005, server_default="0.005")
+    price_gpu: Mapped[float] = mapped_column(Float, default=1.0, server_default="1.0")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

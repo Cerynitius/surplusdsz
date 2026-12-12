@@ -4,6 +4,7 @@ import { FormEvent, useState } from "react";
 import Link from "next/link";
 import { useAuth } from "@/components/auth-provider";
 import { api, ApiError } from "@/lib/api";
+import { withEncryptedPassword } from "@/lib/login-crypto";
 import { btnPrimary, fieldClass } from "@/lib/cn";
 
 export default function LoginPage() {
@@ -18,13 +19,15 @@ export default function LoginPage() {
     setPending(true);
     setError(null);
     try {
-      const res = await api<{ access_token: string }>("/api/v1/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      });
+      const res = await withEncryptedPassword(password, "login", (enc) =>
+        api<{ access_token: string }>("/api/v1/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ email, enc }),
+        }),
+      );
       await login(res.access_token);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "登录失败");
+      setError(err instanceof ApiError || err instanceof Error ? err.message : "登录失败");
     } finally {
       setPending(false);
     }

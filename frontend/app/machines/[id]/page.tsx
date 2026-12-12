@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { useAuth } from "@/components/auth-provider";
+import { btnPrimary } from "@/lib/cn";
 import { ContactBlock } from "@/components/contact-block";
 import { api } from "@/lib/api";
 import { KIND_LABEL, type MachineDetail } from "@/lib/types";
@@ -38,6 +39,20 @@ export default function MachineDetailPage() {
 
   return (
     <div className="space-y-6">
+      {machine.on_demand ? (
+        <div className="flex flex-wrap items-center justify-between gap-4 border border-accent bg-white p-5">
+          <div className="text-sm">
+            <div className="font-medium">这台机器可以按量开实例</div>
+            <div className="mt-1 text-muted">
+              不用预约：随开随用，按开机时长扣积分。CPU {machine.price_cpu}/线程·时 · 内存 {machine.price_mem}/GB·时 · GPU{" "}
+              {machine.price_gpu}/卡·时（可切 1/4、1/2 卡）
+            </div>
+          </div>
+          <Link href={`/instances/new?machine=${machine.id}`} className={btnPrimary}>
+            开实例
+          </Link>
+        </div>
+      ) : null}
       <div className="border border-line bg-white p-6">
         <p className="text-sm text-muted">{KIND_LABEL[machine.kind]}</p>
         <h1 className="mt-1 text-xl font-semibold">{machine.name}</h1>

@@ -19,3 +19,5 @@ backend/*.sqlite3
 .idea/
 .vscode/
 *.log
+dist/
+frontend/tsconfig.tsbuildinfo

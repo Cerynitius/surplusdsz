@@ -99,6 +99,7 @@ function ProfileForm({
   const [groupNick, setGroupNick] = useState(user.wechat_group_nick ?? "");
   const [other, setOther] = useState(user.contact_other ?? "");
   const [notify, setNotify] = useState(user.notify_by_email);
+  const [keys, setKeys] = useState(user.ssh_pubkeys ?? "");
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -110,6 +111,7 @@ function ProfileForm({
       wechat_group_nick: groupNick,
       contact_other: other,
       notify_by_email: notify,
+      ssh_pubkeys: keys,
     });
   }
 
@@ -146,6 +148,16 @@ function ProfileForm({
           <input className={fieldClass} value={other} onChange={(e) => setOther(e.target.value)} />
         </label>
       </div>
+      <label className="block text-sm">
+        SSH 公钥（每行一个；之后新建的实例都会带上，可以免密码登录）
+        <textarea
+          rows={3}
+          className={fieldClass + " font-mono text-xs"}
+          value={keys}
+          placeholder="ssh-ed25519 AAAA... me@laptop"
+          onChange={(e) => setKeys(e.target.value)}
+        />
+      </label>
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} />
         将预约通知发送至登录邮箱

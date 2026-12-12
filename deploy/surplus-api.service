@@ -1,0 +1,14 @@
+[Unit]
+Description=surplusdsz API (FastAPI)
+After=network-online.target surplus-node.service
+
+[Service]
+User=surplus
+WorkingDirectory=/opt/surplus/api
+EnvironmentFile=/etc/surplus-api.env
+ExecStart=/opt/surplus/api-venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

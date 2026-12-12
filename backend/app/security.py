@@ -7,12 +7,18 @@ import jwt
 from app.config import get_settings
 
 
+def _bcrypt_input(password: str) -> bytes:
+    # bcrypt only uses the first 72 bytes; bcrypt >= 5 raises instead of truncating,
+    # so truncate here exactly as older versions did (existing hashes still match)
+    return password.encode("utf-8")[:72]
+
+
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    return bcrypt.hashpw(_bcrypt_input(password), bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+    return bcrypt.checkpw(_bcrypt_input(password), hashed.encode("utf-8"))
 
 
 def create_access_token(user_id: UUID) -> str:

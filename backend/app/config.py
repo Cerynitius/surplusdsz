@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     bootstrap_admin_email: str = "admin@surplus.local"
     bootstrap_admin_password: str = "surplusdsz"
     bootstrap_invite_codes: str = "WELCOME,WELCOME2"
+    # seed the three demo machines on an empty database
+    bootstrap_demo: bool = True
+    # login / register must send the password encrypted (app.login_crypto)
+    require_encrypted_password: bool = True
+    max_images_per_user: int = 10
     public_app_url: str = "http://localhost:3000"
     smtp_host: str = ""
     smtp_port: int = 587

@@ -1,0 +1,242 @@
+"""Workload -> instance size, and right-sizing from measured usage.
+
+The numbers are rules of thumb for picking a starting size; the right-sizing step
+then corrects them from what the instance actually used."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+WORKLOADS: dict[str, dict[str, Any]] = {
+    "notebook": {"label": "Jupyter 调试 / 课程作业", "params": []},
+    "cpu_batch": {"label": "数据预处理 / 编译 / 纯 CPU 计算", "params": ["threads"]},
+    "llm_infer": {"label": "大模型推理", "params": ["model_b", "quant"]},
+    "llm_finetune": {"label": "大模型微调", "params": ["model_b", "method"]},
+    "train_small": {"label": "小模型训练（几千万到几亿参数）", "params": ["model_m"]},
+    "cv_train": {"label": "视觉训练（ResNet / YOLO / ViT）", "params": []},
+    "multi_gpu": {"label": "多卡训练（DDP）", "params": []},
+}
+
+BYTES_PER_PARAM = {"fp16": 2.0, "int8": 1.05, "int4": 0.56}
+
+
+DEFAULT_LIMITS = {"min_mem_mib": 1024, "min_sm_pct": 10, "ctx_mib": 384}
+STEP_MIB = 256          # slice sizes are rounded up to this
+
+
+def _card_info(node: dict) -> tuple[int, dict, str]:
+    gpus = node.get("gpus", [])
+    name = gpus[0]["name"] if gpus else ""
+    card_mib = min(g["memory_mib"] for g in gpus) if gpus else 0
+    limits = {**DEFAULT_LIMITS, **(node.get("gpu_limits") or {})}
+    limits.setdefault("max_mem_mib", card_mib - limits["ctx_mib"])
+    return card_mib, limits, name
+
+
+def card_mib_of(node: dict | None) -> int:
+    gpus = (node or {}).get("gpus") or []
+    return min(g["memory_mib"] for g in gpus) if gpus else 16384
+
+
+def slice_for(need_gb: float, card_mib: int, limits: dict) -> dict | None:
+    """Smallest slice with `need_gb` of memory; None if it takes a whole card."""
+    mem = int(math.ceil(need_gb * 1024 / STEP_MIB) * STEP_MIB)
+    mem = max(mem, limits["min_mem_mib"])
+    if mem > limits["max_mem_mib"] * 0.9:          # nearly a card: give the card
+        return None
+    return {"count": 1, "mem_mib": mem, "sm_pct": 0}
+
+
+def gpu_label(g: dict, card_mib: int) -> str:
+    if not g or g.get("count", 0) <= 0:
+        return "不带 GPU"
+    if g["count"] > 1 or not g.get("mem_mib"):
+        return f"{g['count']} 张整卡"
+    sm = g.get("sm_pct") or max(10, min(100, round(100 * (g["mem_mib"] + 384) / max(card_mib, 1))))
+    return f"{g['mem_mib'] / 1024:.2f} GB 显存 + {sm}% 算力"
+
+
+def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
+    why: list[str] = []
+    if workload == "notebook":
+        return 3.0, ["调试和小实验一般用不到几 GB 显存"]
+    if workload == "llm_infer":
+        b, q = float(p.get("model_b", 7)), p.get("quant", "fp16")
+        w = b * BYTES_PER_PARAM.get(q, 2.0)
+        need = w * 1.2 + 0.8
+        why.append(f"{b:g}B 模型 {q} 权重约 {w:.1f} GB，加 20% KV cache / 激活和约 0.8 GB 运行时开销")
+        return need, why
+    if workload == "llm_finetune":
+        b, m = float(p.get("model_b", 7)), p.get("method", "qlora")
+        if m == "full":
+            need = 16 * b + 2
+            why.append(f"全参数微调（fp16 混合精度 + Adam）每参数约 16 字节：{b:g}B ≈ {16*b:.0f} GB")
+        elif m == "lora":
+            need = 2 * b * 1.15 + 2
+            why.append(f"LoRA：fp16 权重 {2*b:.1f} GB 冻结，加适配器、优化器和激活约 {0.3*b+2:.1f} GB")
+        else:
+            need = 0.56 * b + 0.3 * b + 2
+            why.append(f"QLoRA：4-bit 权重约 {0.56*b:.1f} GB，加激活和适配器约 {0.3*b+2:.1f} GB")
+        return need, why
+    if workload == "train_small":
+        m = float(p.get("model_m", 100))
+        need = 0.016 * m + 3
+        why.append(f"{m:g}M 参数 × 每参数约 16 字节（权重 + 梯度 + Adam）≈ {0.016*m:.1f} GB，加约 3 GB 激活")
+        return need, why
+    if workload in ("cv_train", "multi_gpu"):
+        return math.inf, ["视觉训练的 batch 越大越快，给整卡"]
+    return 0.0, []
+
+
+def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") -> dict:
+    if workload not in WORKLOADS:
+        raise ValueError(f"不认识的负载类型：{workload}")
+    card_mib, limits, gpu_name = _card_info(node)
+    card_gb = card_mib / 1024
+    gpu_name = gpu_name or gpu_name_hint
+    n_cards = len(node.get("gpus", []))
+    reasons: list[str] = []
+    warnings: list[str] = []
+    gpu: dict = {"count": 0, "mem_mib": 0, "sm_pct": 0}
+
+    if workload == "cpu_batch":
+        threads = int(params.get("threads") or 16)
+        cpus, mem = threads, max(16, 2 * threads)
+        reasons.append(f"{threads} 线程，每线程配 2 GB 内存；不带 GPU，按量只算 CPU 和内存")
+    else:
+        need, why = _gpu_need_gb(workload, params)
+        reasons += why
+        whole = {"count": 1, "mem_mib": 0, "sm_pct": 0}
+        if workload == "multi_gpu":
+            gpu = {"count": max(2, n_cards), "mem_mib": 0, "sm_pct": 0}
+            reasons.append(f"DDP 用 {gpu['count']} 张整卡")
+        elif need == math.inf or not card_mib:
+            gpu = whole
+        else:
+            fit = slice_for(need, card_mib, limits) if need <= card_gb else None
+            if fit:
+                gpu = fit
+                reasons.append(f"需要约 {need:.1f} GB 显存 → 切 {fit['mem_mib']/1024:.2f} GB，"
+                               f"算力按显存比例给（约 {gpu_label(fit, card_mib).split('+ ')[1]}）")
+            elif need <= card_gb:
+                gpu = whole
+                reasons.append(f"需要约 {need:.1f} GB 显存，接近一整张卡（{card_gb:.0f} GB）→ 整卡")
+            else:
+                cards = math.ceil(need / max(card_gb, 1e-6))
+                if cards > n_cards:
+                    warnings.append(f"约需 {need:.0f} GB 显存，超过这台机器全部 {n_cards} 张卡（每张 {card_gb:.0f} GB）。"
+                                    "换更小的模型，或用更低精度（int4 / QLoRA）")
+                    cards = n_cards
+                gpu = {"count": max(cards, 1), "mem_mib": 0, "sm_pct": 0}
+                reasons.append(f"需要约 {need:.0f} GB 显存 → {gpu['count']} 张整卡")
+                if workload == "llm_infer" and params.get("quant", "fp16") == "fp16":
+                    b = float(params.get("model_b", 7))
+                    for q in ("int8", "int4"):
+                        if b * BYTES_PER_PARAM[q] * 1.2 + 0.8 <= card_gb:
+                            reasons.append(f"换成 {q} 量化可以放进一张卡，价格减半以上")
+                            break
+        from app.services.pricing import gpu_cards
+        card_equiv = gpu_cards({"gpu": gpu}, card_mib or 16384)
+        per_card_cpu = 10 if workload == "cv_train" else 6
+        cpus = max(4, math.ceil(per_card_cpu * card_equiv / 2) * 2)
+        if workload == "cv_train":
+            reasons.append("数据增强 / 解码吃 CPU：每张卡配约 10 个线程给 DataLoader")
+        gpu_gb = card_equiv * card_gb
+        if workload in ("llm_infer", "llm_finetune"):
+            b = float(params.get("model_b", 7))
+            # QLoRA quantizes on load from fp16 checkpoints; inference loads the stored precision
+            bpp = BYTES_PER_PARAM.get(params.get("quant", "fp16"), 2.0) if workload == "llm_infer" else 2.0
+            mem = max(16, math.ceil(bpp * b * 1.2 + 8))
+            reasons.append(f"加载约 {bpp*b:.0f} GB 的权重需要同样大小的内存中转")
+        else:
+            mem = max(16, math.ceil(gpu_gb * 2))
+        mem = int(math.ceil(mem / 4) * 4)
+        if "V100" in gpu_name or "Volta" in gpu_name:
+            warnings.append("V100 不支持 bf16：训练用 fp16 混合精度（torch.autocast(dtype=torch.float16) + GradScaler）")
+            warnings.append("FlashAttention-2 需要 Ampere 及以上：transformers 里用 attn_implementation=\"sdpa\"")
+            if workload == "llm_infer":
+                warnings.append("推理引擎先试 transformers 或 llama.cpp，它们支持 V100")
+
+    disk = 50
+    if workload in ("llm_infer", "llm_finetune"):
+        b = float(params.get("model_b", 7))
+        wgb = b * (BYTES_PER_PARAM.get(params.get("quant", "fp16"), 2.0) if workload == "llm_infer" else 2.0)
+        disk = max(50, int(math.ceil((wgb * 2 + 20) / 10) * 10))
+        reasons.append(f"数据盘 {disk} GB：放权重（约 {wgb:.0f} GB）和检查点")
+
+    spec = {"cpus": int(cpus), "mem_gb": int(mem), "gpu": gpu, "disk_gb": disk}
+    return {"workload": workload, "label": WORKLOADS[workload]["label"], "spec": spec,
+            "reasons": reasons, "warnings": warnings, **fits_now(spec, node)}
+
+
+def fits_now(spec: dict, node: dict) -> dict:
+    cap = node.get("capacity", {})
+    blockers = []
+    free_cpu = cap.get("cpus_total", 0) - cap.get("cpus_used", 0)
+    if spec["cpus"] > free_cpu:
+        blockers.append(f"CPU 线程现在只剩 {free_cpu}")
+    free_mem = cap.get("mem_total_gb", 0) - cap.get("mem_used_gb", 0)
+    if spec["mem_gb"] > free_mem:
+        blockers.append(f"内存现在只剩 {free_mem} GB")
+    g = spec.get("gpu") or {}
+    cards = node.get("gpus", [])
+    if g.get("count", 0) > 0:
+        if g["count"] > 1 or not (g.get("mem_mib") or g.get("share")):
+            empty = sum(1 for c in cards if c.get("whole_card_free"))
+            if empty < g["count"]:
+                blockers.append(f"空着的整卡现在有 {empty} 张，需要 {g['count']} 张；可以先用无卡模式开机")
+        else:
+            card_mib = card_mib_of(node)
+            mem = g.get("mem_mib") or (card_mib - 4 * 384) * int(g["share"]) // 4   # older n/4 form
+            sm = g.get("sm_pct") or max(10, min(100, round(100 * (mem + 384) / card_mib)))
+            if not any(c.get("free_mem_mib", 0) >= mem and c.get("free_sm_pct", 0) >= sm for c in cards):
+                best = max(cards, key=lambda c: c.get("free_mem_mib", 0), default=None)
+                left = f"（剩得最多的卡还有 {best['free_mem_mib']/1024:.1f} GB / {best['free_sm_pct']}%）" if best else ""
+                blockers.append(f"没有哪张卡还放得下 {mem/1024:.2f} GB + {sm}% 算力{left}；可以改小，或先用无卡模式开机")
+    return {"fits_now": not blockers, "blockers": blockers}
+
+
+def rightsize(spec: dict, usage: dict | None, node: dict) -> list[dict]:
+    """Suggestions from at least ~15 min of samples on the current size."""
+    if not usage or usage.get("window_s", 0) < 900:
+        return []
+    out: list[dict] = []
+    cpus = int(spec["cpus"])
+    cpu_p95 = usage["cpu_pct"]["p95"] / 100          # busy threads
+    floor = 4 if (spec.get("gpu") or {}).get("count", 0) > 0 else 2
+    if cpus > floor and cpu_p95 < 0.3 * cpus:
+        new = max(floor, int(math.ceil(cpu_p95 * 1.5 / 2) * 2))
+        if new < cpus:
+            out.append({"field": "cpus", "from": cpus, "to": new,
+                        "why": f"CPU 95 分位只用到约 {cpu_p95:.1f} 个线程"})
+    if usage["cpu_pct"]["p95"] > 90 * cpus:
+        out.append({"field": "cpus", "from": cpus, "to": cpus * 2, "why": "CPU 一直跑满，DataLoader 可能在拖 GPU"})
+    mem, peak = int(spec["mem_gb"]), usage["mem_gb"]["peak"]
+    if peak > 0.9 * mem:
+        out.append({"field": "mem_gb", "from": mem, "to": int(math.ceil(mem * 1.5 / 4) * 4),
+                    "why": f"内存峰值 {peak:.1f} GB，接近上限，容易被 OOM 杀掉"})
+    elif mem > 16 and peak < 0.4 * mem:
+        new = max(8, int(math.ceil(peak * 1.6 / 4) * 4))
+        if new < mem:
+            out.append({"field": "mem_gb", "from": mem, "to": new, "why": f"内存峰值只有 {peak:.1f} GB"})
+    g = spec.get("gpu") or {}
+    if g.get("count", 0) == 1:
+        gpeak = usage["gpu_mem_mib"]["peak"]
+        sm_avg = usage["gpu_sm_pct"]["avg"]
+        card_mib, limits, _ = _card_info(node)
+        card_mib = card_mib or 16384
+        cur = g.get("mem_mib") or (card_mib - limits["ctx_mib"])
+        if gpeak < 100 and sm_avg < 1:
+            out.append({"field": "gpu", "from": g, "to": {"count": 0, "mem_mib": 0, "sm_pct": 0},
+                        "why": "这段时间 GPU 没被用过，可以用无卡模式开机，只付 CPU 和内存"})
+        else:
+            fit = slice_for(gpeak * 1.3 / 1024, card_mib, limits)
+            if fit and fit["mem_mib"] <= cur - 1024:
+                out.append({"field": "gpu", "from": g, "to": fit,
+                            "why": f"显存峰值 {gpeak/1024:.1f} GB，{fit['mem_mib']/1024:.2f} GB 的切片就够"})
+            elif g.get("mem_mib") and gpeak > 0.9 * g["mem_mib"]:
+                bigger = slice_for(g["mem_mib"] * 1.5 / 1024, card_mib, limits) or {"count": 1, "mem_mib": 0, "sm_pct": 0}
+                out.append({"field": "gpu", "from": g, "to": bigger,
+                            "why": f"显存峰值 {gpeak/1024:.1f} GB，贴着上限，随时会显存不足"})
+    return out

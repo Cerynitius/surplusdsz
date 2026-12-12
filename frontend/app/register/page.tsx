@@ -4,6 +4,7 @@ import { FormEvent, useState } from "react";
 import Link from "next/link";
 import { useAuth } from "@/components/auth-provider";
 import { api, ApiError } from "@/lib/api";
+import { withEncryptedPassword } from "@/lib/login-crypto";
 import { btnPrimary, fieldClass } from "@/lib/cn";
 
 export default function RegisterPage() {
@@ -20,18 +21,20 @@ export default function RegisterPage() {
     setPending(true);
     setError(null);
     try {
-      const res = await api<{ access_token: string }>("/api/v1/auth/register", {
-        method: "POST",
-        body: JSON.stringify({
-          invite_code: invite,
-          email,
-          password,
-          display_name: name,
+      const res = await withEncryptedPassword(password, "register", (enc) =>
+        api<{ access_token: string }>("/api/v1/auth/register", {
+          method: "POST",
+          body: JSON.stringify({
+            invite_code: invite,
+            email,
+            enc,
+            display_name: name,
+          }),
         }),
-      });
+      );
       await login(res.access_token);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "注册失败");
+      setError(err instanceof ApiError || err instanceof Error ? err.message : "注册失败");
     } finally {
       setPending(false);
     }

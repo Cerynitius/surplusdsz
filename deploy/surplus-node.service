@@ -1,0 +1,14 @@
+[Unit]
+Description=surplus node agent (on-demand containers)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+WorkingDirectory=/opt/surplus/node
+EnvironmentFile=/etc/surplus-node.env
+ExecStart=/opt/surplus/node-venv/bin/uvicorn surplus_node.app:app --host 127.0.0.1 --port 7700
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

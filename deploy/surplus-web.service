@@ -1,0 +1,14 @@
+[Unit]
+Description=surplusdsz web (Next.js standalone)
+After=surplus-api.service
+
+[Service]
+User=surplus
+WorkingDirectory=/opt/surplus/web
+Environment=PORT=3000 HOSTNAME=0.0.0.0 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

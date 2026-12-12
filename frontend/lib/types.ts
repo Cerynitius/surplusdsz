@@ -15,6 +15,7 @@ export type User = Contacts & {
   display_name: string;
   is_admin: boolean;
   notify_by_email: boolean;
+  ssh_pubkeys: string | null;
   created_at: string;
 };
 
@@ -56,6 +57,10 @@ export type Machine = {
   has_cuda: boolean;
   created_at: string;
   next_gap: string | null;
+  on_demand?: boolean;
+  price_cpu?: number | null;
+  price_mem?: number | null;
+  price_gpu?: number | null;
 };
 
 export type AvailabilityWindow = {
@@ -160,3 +165,153 @@ export function hasContacts(person: Contacts | null | undefined) {
   if (!person) return false;
   return Boolean(person.contact_email || person.wechat || person.wechat_group_nick || person.contact_other);
 }
+
+// ---- on-demand instances ---------------------------------------------------
+// count > 1: whole cards. count 1: mem_mib 0 = whole card, else a slice of mem_mib MiB and
+// sm_pct % of the SMs (0 = in proportion to memory). frac is filled in by the node.
+export type GpuSpec = { count: number; mem_mib?: number; sm_pct?: number; share?: number; frac?: number };
+export type InstanceSpec = { cpus: number; mem_gb: number; gpu: GpuSpec; disk_gb: number; image?: string };
+
+export type GpuSlice = { uuid: string; index: number; mem_limit_mib: number | null; sm_limit_pct: number | null; frac?: number };
+export type Allocation = { cpus: number[]; mems: number[]; mem_gb: number; gpus: GpuSlice[] };
+
+export type Stat = { now: number; peak: number; p95: number; avg: number };
+export type Usage = {
+  window_s: number;
+  samples: number;
+  cpu_pct: Stat;
+  mem_gb: Stat;
+  gpu_mem_mib: Stat;
+  gpu_sm_pct: Stat;
+  rootfs_gb: number;
+};
+
+export type Instance = {
+  id: string;
+  machine_id: string;
+  machine_name: string | null;
+  user_id: string;
+  name: string;
+  spec: InstanceSpec;
+  workload: string | null;
+  status: "running" | "stopped" | "error";
+  gpu_mode: "normal" | "none";
+  alloc: Allocation | null;
+  ports: { ssh: number; jupyter: number; app: number } | null;
+  password: string | null;
+  note: string | null;
+  idle_stop_hours: number;
+  hourly_rate: number;
+  total_cost: number;
+  last_started_at: string | null;
+  created_at: string;
+  connect_hosts: string[];
+  usage: Usage | null;
+  data_disk: { used_gb: number; size_gb: number } | null;
+  visibility: Visibility;
+  access: "owner" | "shared";
+  owner_name: string | null;
+  stop_at: string | null;
+  balloon: { borrowed_threads: number; lent_threads: number; busy_threads: number } | null;
+};
+
+export type BaseImage = { tag: string; size_gb: number; created: string | null; title: string | null; default: boolean };
+export type UserImage = {
+  id: string;
+  machine_id: string;
+  machine_name: string | null;
+  name: string;
+  note: string | null;
+  tag: string;
+  base_image: string | null;
+  source_instance_id: string | null;
+  source_name: string | null;
+  status: "saving" | "ready" | "failed";
+  size_gb: number | null;
+  error: string | null;
+  created_at: string;
+};
+export type MachineImages = { default: string | null; base: BaseImage[]; mine: UserImage[] };
+export type SeriesPoint = { ts: number; cpu_pct: number; mem_gb: number; gpu_mem_mib: number; gpu_sm_pct: number };
+export type Series = {
+  window_s: number;
+  interval_s: number;
+  points: SeriesPoint[];
+  limits: { cpus: number | null; mem_gb: number | null; gpu_mem_mib: number | null };
+};
+
+export type Visibility = "private" | "users" | "members";
+export type Sharing = { visibility: Visibility; users: { id: string; email: string; display_name: string }[] };
+
+export type PriceBreakdown = { cpu: number; mem: number; gpu: number; gpu_cards?: number; total: number };
+
+export type Suggestion = {
+  field: "cpus" | "mem_gb" | "gpu";
+  from: number | GpuSpec;
+  to: number | GpuSpec;
+  why: string;
+  rate_after: number;
+};
+
+export type InstanceDetail = {
+  instance: Instance;
+  events: { ts: number; kind: string; detail: string }[];
+  suggestions: Suggestion[];
+  price: PriceBreakdown;
+  price_no_gpu: PriceBreakdown;
+  sharing: Sharing | null;
+  card_mib?: number;
+  gpu_limits?: GpuLimits | null;
+  n_cards?: number;
+};
+
+export type NodeGpu = {
+  index: number; uuid: string; name: string; memory_mib: number; numa_node: number;
+  tenants: number; used_frac: number; whole_taken: boolean;
+  free_mem_mib: number; free_sm_pct: number; whole_card_free: boolean;
+};
+export type GpuShare = { share: number; of: number; mem_mib: number; sm_pct: number; whole: boolean };
+export type GpuLimits = { min_mem_mib: number; min_sm_pct: number; max_mem_mib: number; ctx_mib: number; max_tenants: number };
+export type NodeInfo = {
+  cpu_model: string;
+  numa_nodes: Record<string, number>;
+  capacity: {
+    cpus_total: number; cpus_used: number; cpus_free_by_node: Record<string, number>;
+    mem_total_gb: number; mem_used_gb: number;
+  };
+  gpus: NodeGpu[];
+  gpu_shares: GpuShare[];
+  gpu_limits?: GpuLimits;
+  instances: { total: number; running: number };
+};
+
+export type OndemandInfo = {
+  node: NodeInfo;
+  prices: { cpu: number; mem: number; gpu: number };
+  workloads: Record<string, string>;
+  is_owner: boolean;
+  balance: number;
+};
+
+export type Recommendation = {
+  workload: string;
+  label: string;
+  spec: InstanceSpec;
+  reasons: string[];
+  warnings: string[];
+  fits_now: boolean;
+  blockers: string[];
+  price: PriceBreakdown;
+  runway_hours: number | null;
+};
+
+export type CreditTxn = {
+  id: string; kind: "grant" | "charge" | "earn" | "adjust"; amount: number; balance_after: number;
+  instance_id: string | null; detail: string | null; created_at: string;
+};
+export type CreditSummary = { balance: number; txns: CreditTxn[]; spend_rate: number; earn_rate: number; as_of: string };
+
+export type NodeConfig = {
+  on_demand: boolean; node_url: string | null; has_token: boolean; connect_hosts: string | null;
+  price_cpu: number; price_mem: number; price_gpu: number;
+};

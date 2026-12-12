@@ -1,0 +1,79 @@
+"""Node agent settings. Every value can be overridden with an environment
+variable of the same name prefixed with SURPLUS_NODE_ (e.g. SURPLUS_NODE_TOKEN)."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class NodeSettings(BaseSettings):
+    # Shared secret the platform sends as "Authorization: Bearer <token>".
+    token: str = "change-me"
+    listen_host: str = "0.0.0.0"
+    listen_port: int = 7700
+
+    # Where instance data disks, HAMi caches and the state DB live.
+    data_root: Path = Path("/var/lib/surplus-node")
+    state_db: Path = Path("/var/lib/surplus-node/state.db")
+
+    # HAMi-core hook library on the host; bind-mounted read-only into GPU instances.
+    vgpu_lib: Path = Path("/opt/surplus/hami/libvgpu.so")
+
+    # Host keeps these logical CPUs and this much RAM for itself.
+    reserved_cpus: str = "0,44,22,66"
+    reserved_mem_gb: int = 16
+
+    # Host ports handed out to instances: 3 per instance (ssh, jupyter, app).
+    port_min: int = 30000
+    port_max: int = 39999
+
+    # GPU slicing. Slices are any size: memory in MiB and an SM %. Every tenant
+    # loses `gpu_ctx_mib` to its CUDA context, which HAMi does not count, so that
+    # much is reserved per slice. `gpu_slices` only defines the quarter/half presets.
+    gpu_slices: int = 4
+    gpu_ctx_mib: int = 384
+    gpu_min_mem_mib: int = 1024
+    gpu_min_sm_pct: int = 10
+    gpu_max_tenants: int = 8
+    # Kill an instance whose processes use more than limit * factor + slack.
+    gpu_overuse_factor: float = 1.05
+    gpu_overuse_slack_mib: int = 256
+    gpu_overuse_strikes: int = 3
+
+    default_image: str = "surplus/base:cu126"
+    # images offered as "base images" (every tag of these repos); saved user images live in surplus-user/
+    base_image_repos: list[str] = ["surplus/base"]
+    default_disk_gb: int = 50
+    max_disk_gb: int = 500
+    # Soft limit on the container's writable layer ("system disk").
+    rootfs_soft_limit_gb: int = 50
+
+    sample_interval_s: float = 10.0
+    # overload guard (guard.py): stop containers in order when available memory stays under
+    # max(guard_min_free_gb, guard_min_free_pct % of RAM) or memory pressure ("full" avg10) stays high
+    guard_interval_s: float = 5.0
+    guard_min_free_gb: float = 6.0
+    guard_min_free_pct: float = 3.0
+    guard_psi_full_pct: float = 40.0
+    guard_strikes: int = 3              # consecutive bad checks before acting
+    guard_cooldown_s: float = 45.0      # between two stops, so freed memory shows up
+    max_running_instances: int = 32     # refuse to start more than this many at once
+    # CPU balloon (balloon.py): lend idle threads to instances that fill theirs
+    balloon_enabled: bool = True
+    balloon_interval_s: float = 2.0
+    balloon_idle_ticks: int = 5         # idle this many ticks before lending
+    balloon_max_factor: float = 1.0     # borrowed threads <= this x guaranteed threads
+    balloon_keep_threads: int = 2       # a lender always keeps this many of its own
+    balloon_step: int = 4               # threads gained / returned per tick
+
+    model_config = SettingsConfigDict(env_prefix="SURPLUS_NODE_", env_file="/etc/surplus-node.env", extra="ignore")
+
+    @property
+    def reserved_cpu_set(self) -> set[int]:
+        return {int(x) for x in self.reserved_cpus.split(",") if x.strip()}
+
+
+@lru_cache
+def get_settings() -> NodeSettings:
+    return NodeSettings()

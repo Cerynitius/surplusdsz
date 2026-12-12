@@ -1,0 +1,14 @@
+# Small image for testing the node agent end to end (no PyTorch, no Jupyter).
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive TZ=Asia/Shanghai LANG=C.UTF-8
+RUN sed -i 's#http://archive.ubuntu.com#http://mirrors.tuna.tsinghua.edu.cn#; s#http://security.ubuntu.com#http://mirrors.tuna.tsinghua.edu.cn#' /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get update && apt-get install -y --no-install-recommends openssh-server python3 procps iproute2 \
+ && rm -rf /var/lib/apt/lists/* \
+ && sed -i 's/^#\?PermitRootLogin .*/PermitRootLogin yes/; s/^#\?PasswordAuthentication .*/PasswordAuthentication yes/; s/^AcceptEnv/#AcceptEnv/' /etc/ssh/sshd_config \
+ && rm -f /etc/ssh/ssh_host_* && mkdir -p /opt/venv/bin && ln -s /usr/bin/python3 /opt/venv/bin/python
+COPY surplus-init /usr/local/bin/surplus-init
+RUN chmod +x /usr/local/bin/surplus-init \
+ && printf '#!/bin/sh\n[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A\n' > /usr/local/bin/surplus-hostkeys \
+ && chmod +x /usr/local/bin/surplus-hostkeys && sed -i '2i /usr/local/bin/surplus-hostkeys' /usr/local/bin/surplus-init
+WORKDIR /root
+CMD ["/usr/local/bin/surplus-init"]

@@ -89,16 +89,27 @@ USER_PROFILE_COLUMNS = (
     ("wechat_group_nick", "VARCHAR(80)"),
     ("contact_other", "TEXT"),
     ("notify_by_email", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("credits", "FLOAT NOT NULL DEFAULT 0"),
+    ("ssh_pubkeys", "TEXT"),
 )
 
 WINDOW_COLUMNS = (("repeat", "VARCHAR(16) NOT NULL DEFAULT 'weekly'"),)
 BOOKING_COLUMNS = (("series_id", "CHAR(36)"),)
+INSTANCE_COLUMNS = (("visibility", "VARCHAR(10) NOT NULL DEFAULT 'private'"), ("stop_at", "DATETIME"))
+
 MACHINE_SPEC_COLUMNS = (
     ("cuda_version", "VARCHAR(40)"),
     ("is_vps", "BOOLEAN NOT NULL DEFAULT 0"),
     ("has_python", "BOOLEAN NOT NULL DEFAULT 0"),
     ("has_conda", "BOOLEAN NOT NULL DEFAULT 0"),
     ("has_cuda", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("on_demand", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("node_url", "VARCHAR(255)"),
+    ("node_token", "VARCHAR(255)"),
+    ("connect_hosts", "VARCHAR(255)"),
+    ("price_cpu", "FLOAT NOT NULL DEFAULT 0.02"),
+    ("price_mem", "FLOAT NOT NULL DEFAULT 0.005"),
+    ("price_gpu", "FLOAT NOT NULL DEFAULT 1.0"),
 )
 
 BEGINNER_GUIDE = """本站用于预约闲置算力。同一账号既可上架机器，亦可预约他人机器。
@@ -129,6 +140,7 @@ def ensure_user_profile_columns(engine: Engine) -> None:
     _add_columns(engine, "availability_windows", WINDOW_COLUMNS)
     _add_columns(engine, "bookings", BOOKING_COLUMNS)
     _add_columns(engine, "machines", MACHINE_SPEC_COLUMNS)
+    _add_columns(engine, "instances", INSTANCE_COLUMNS)
 
 
 def ensure_overlap_constraint(engine: Engine) -> None:
@@ -174,7 +186,7 @@ def bootstrap(db: Session) -> None:
                 )
             )
 
-    if db.scalars(select(Machine).limit(1)).first() is None:
+    if settings.bootstrap_demo and db.scalars(select(Machine).limit(1)).first() is None:
         for spec in DEMO_MACHINES:
             payload = dict(spec)
             windows = payload.pop("windows")

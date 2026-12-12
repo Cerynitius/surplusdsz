@@ -15,6 +15,9 @@ const LINKS = [
   { href: "/me/inbox", label: "审批", match: (path: string) => path === "/me/inbox" },
   { href: "/me/bookings", label: "预约", match: (path: string) => path === "/me/bookings" },
   { href: "/me/machines", label: "机器", match: (path: string) => path.startsWith("/me/machines") },
+  { href: "/instances", label: "实例", match: (path: string) => path.startsWith("/instances") },
+  { href: "/me/images", label: "镜像", match: (path: string) => path === "/me/images" },
+  { href: "/me/credits", label: "积分", match: (path: string) => path === "/me/credits" },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -91,6 +94,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   )}
                 >
                   邀请码
+                </Link>
+                <Link
+                  href="/admin/credits"
+                  className={cn(
+                    "flex items-center px-3 whitespace-nowrap",
+                    pathname.startsWith("/admin/credits")
+                      ? "border-b-2 border-accent text-accent"
+                      : "text-muted hover:text-ink",
+                  )}
+                >
+                  发积分
                 </Link>
               </>
             ) : null}
