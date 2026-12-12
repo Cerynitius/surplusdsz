@@ -4,7 +4,41 @@
 
 典型情况：你有一台多核 CPU 晚上闲着，同时缺一张 GPU 跑训练——把 CPU 挂上去，再去约别人的 GPU 机。两边是同一套账号，没有「只能当机主」或「只能当租客」的分户。
 
-> **当前状态：** 只有这份文档。工程尚未初始化，本仓库日后会作为 git 仓库。
+> **当前状态（2026-12）：** 已实现，正在校内机器上运行。除了下面设计里的上架、日历预约和报备批准，还加了 AutoDL 式的按需 GPU 实例，见[已实现：按需 GPU 实例](#已实现按需-gpu-实例)。「它要解决什么」以下是最初的设计文档，细节与代码不一致时以代码为准。
+
+---
+
+## 已实现：按需 GPU 实例
+
+成员在页面上选卡、开实例，通过 SSH 或 Jupyter 进去，按积分计费。
+
+**节点 agent（`node/surplus_node`）**
+- Docker 容器 + HAMi vGPU 切片：显存和 SM 份额都可以自定义大小，按 NUMA 分配 CPU 和 GPU
+- 每个实例有独立的磁盘，停止后可以存成镜像
+- 监控：每 10 s 采样一次，保留 6 h 曲线
+- 内存守护：设置 OOM 优先级，内存紧张时按顺序回收（孤儿容器 → 空闲最久的 → 最新的忙实例）
+- CPU 气球：空闲线程借给忙的实例，主人一用就收回
+
+**平台（`backend/` + `frontend/`）**
+- 实例 API：积分计量、定价、调整规格建议
+- 实例分享：仅自己 / 指定成员 / 全体成员
+- 加密登录（RSA-OAEP + AES-GCM）、定时关机、个人镜像、账号 SSH 公钥、用量曲线
+- 页面：实例列表 / 新建 / 详情（GPU 选择、分享、监控图、定时关机、存镜像）、我的镜像、个人资料里的 SSH 公钥
+
+**部署（`deploy/`）**
+
+```bash
+# 开发机：构建前端（standalone）并打包
+cd frontend && npm run build && cd ..
+./deploy/make-bundle.sh                # → dist/surplus-platform.tgz
+
+# 节点（已在运行 surplus-node）：解开包后安装 / 更新 API 和网页
+sudo ./deploy/install-platform.sh [PUBLIC_HOST]
+# 把本机登记为按需机器
+sudo /opt/surplus/api-venv/bin/python deploy/register-node.py --name node1 --hosts 10.0.0.12,node1
+```
+
+systemd 单元：`surplus-node`（127.0.0.1:7700）、`surplus-api`（127.0.0.1:8000）、`surplus-web`（:3000），见 `deploy/*.service`。实例的基础镜像在 `images/base`。本地开发用 `./start.sh`。
 
 ---
 
