@@ -264,3 +264,11 @@ def test_spec_and_allocation_round_trip_keep_integers_integral():
     assert b.cpu_quota == 0.5 and b.hold == a.hold and b.mem_gb == 0.75 and b.mem_mib == 768
     old = Allocation.from_dict({"cpus": [1, 45], "mems": [0], "mem_gb": 4})   # before this change
     assert old.cpu_quota is None and old.held == [1, 45] and old.mem_mib == 4096
+
+
+def test_io_limits_follow_the_cpu_quota():
+    from surplus_node.docker_ops import io_limit_line
+    al = mk()
+    assert io_limit_line(al.allocate(Spec(0.25, 0.5), []), "259:0") == "259:0 rbps=100000000 wbps=100000000 riops=10000 wiops=10000"
+    assert io_limit_line(al.allocate(Spec(0.75, 1), []), "259:0") == "259:0 rbps=300000000 wbps=300000000 riops=30000 wiops=30000"
+    assert io_limit_line(al.allocate(Spec(2, 2), []), "259:0") == "259:0 rbps=max wbps=max riops=max wiops=max"

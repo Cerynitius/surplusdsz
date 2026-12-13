@@ -208,6 +208,45 @@ def boot_boost(name: str, alloc: Allocation, seconds: float = BOOST_S) -> bool:
     return True
 
 
+# Disk IO for fractional instances: io.max on the physical disk under the instance storage, in
+# proportion to the CPU quota (IO through the loop images is charged to the instance's cgroup at
+# that disk). Whole-core instances are not limited. Proportional io.weight (iocost) was tried on
+# this node's SSD and never engaged: its SLC cache makes the cost model and latency targets useless.
+IO_MBPS_PER_CPU = 400
+IO_IOPS_PER_CPU = 40_000
+STORAGE_PATH = "/var/lib/surplus-node"
+
+
+def storage_disk(path: str = STORAGE_PATH) -> str | None:
+    """MAJ:MIN of the whole disk holding `path` (io.max takes disks, not partitions)."""
+    st = os.stat(path)
+    p = Path(f"/sys/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}").resolve()
+    if (p / "partition").exists():
+        p = p.parent
+    try:
+        return (p / "dev").read_text().strip()
+    except OSError:
+        return None
+
+
+def io_limit_line(alloc: Allocation, disk: str) -> str:
+    if alloc.cpu_quota is None:
+        return f"{disk} rbps=max wbps=max riops=max wiops=max"
+    bps = int(alloc.cpu_quota * IO_MBPS_PER_CPU * 1_000_000)
+    iops = int(alloc.cpu_quota * IO_IOPS_PER_CPU)
+    return f"{disk} rbps={bps} wbps={bps} riops={iops} wiops={iops}"
+
+
+def apply_io_limits(name: str, alloc: Allocation) -> str | None:
+    disk = storage_disk()
+    scope = _scope_dir(name)
+    if not disk or not scope:
+        return None
+    line = io_limit_line(alloc, disk)
+    (scope / "io.max").write_text(line)
+    return line
+
+
 def update_resources(name: str, alloc: Allocation) -> None:
     docker("update", "--cpuset-cpus", ",".join(map(str, alloc.cpus)),
            "--cpuset-mems", ",".join(map(str, alloc.mems)), *cpu_quota_args(alloc),

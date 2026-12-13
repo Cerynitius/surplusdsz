@@ -1,0 +1,8 @@
+[Unit]
+Description=surplus: trim instance disks and the host root (surplus-trim.sh)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/surplus-trim
+Nice=10
+IOSchedulingClass=idle

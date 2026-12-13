@@ -33,6 +33,11 @@ fi
 # OCI runtime "surplus" (runc minus the tmpfs masks that show in df; see surplus-runc). Docker
 # reloads its runtimes on SIGHUP (systemctl reload docker): running containers are not touched
 install -m 755 $D/surplus-runc /usr/local/bin/surplus-runc
+# daily trim of the instance disks (surplus-trim.sh)
+install -m 755 $D/surplus-trim.sh /usr/local/bin/surplus-trim
+install -m 644 $D/surplus-trim.service $D/surplus-trim.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now surplus-trim.timer >/dev/null
 if python3 - <<'PY'
 import json, sys
 p = "/etc/docker/daemon.json"

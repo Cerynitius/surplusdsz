@@ -61,6 +61,7 @@ class Manager:
                     vcpu.sync(i.container, a.cpus, a.mems, a.mem_mib << 20)
                     if a.cpu_quota is not None:     # a start-up boost cut short by a node restart
                         docker_ops.apply_quota(i.container, a)
+                        docker_ops.apply_io_limits(i.container, a)
                 except (OSError, docker_ops.DockerError):
                     pass
 
@@ -198,6 +199,7 @@ class Manager:
                 self._root_quota(iid, name)
                 docker_ops.start(name)
                 docker_ops.boot_boost(name, alloc)
+                self._io_limits(iid, name, alloc)
             except docker_ops.DockerError as e:
                 self.state.event(iid, "start_failed", str(e))
                 raise InstanceError(f"容器启动失败：{e}", 500)
@@ -356,6 +358,14 @@ class Manager:
                 except docker_ops.DockerError as e:
                     raise InstanceError(f"删除镜像失败：{e}", 500)
             self.state.image_delete(image_id)
+
+    def _io_limits(self, iid: str, name: str, alloc: Allocation) -> None:
+        if alloc.cpu_quota is None:
+            return
+        try:
+            docker_ops.apply_io_limits(name, alloc)
+        except (OSError, docker_ops.DockerError) as e:
+            self.state.event(iid, "io_limit_failed", str(e)[:300])
 
     def _root_quota(self, iid: str, name: str) -> None:
         """Hard system-disk limit where the filesystem allows it; never blocks a start."""

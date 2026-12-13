@@ -1,0 +1,10 @@
+[Unit]
+Description=surplus: trim instance disks daily
+
+[Timer]
+OnCalendar=*-*-* 05:10
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
