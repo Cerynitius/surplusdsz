@@ -10,11 +10,20 @@ from typing import Any
 
 WORKLOADS: dict[str, dict[str, Any]] = {
     "notebook": {"label": "Jupyter 调试 / 课程作业", "params": []},
+    "light": {"label": "轻量试用 / 学 Linux / 写代码", "params": []},
+    "web_service": {"label": "网站 / API 服务 / 爬虫 / 机器人", "params": ["traffic"]},
     "cpu_batch": {"label": "数据预处理 / 编译 / 纯 CPU 计算", "params": ["threads"]},
+    "data_science": {"label": "数据分析（pandas / sklearn / XGBoost）", "params": ["data_gb"]},
     "llm_infer": {"label": "大模型推理", "params": ["model_b", "quant"]},
+    "llm_serve": {"label": "大模型 API 服务（多路并发）", "params": ["model_b", "quant", "concurrency", "ctx_k"]},
     "llm_finetune": {"label": "大模型微调", "params": ["model_b", "method"]},
+    "embed_rag": {"label": "向量检索 / Embedding / RAG", "params": []},
     "train_small": {"label": "小模型训练（几千万到几亿参数）", "params": ["model_m"]},
     "cv_train": {"label": "视觉训练（ResNet / YOLO / ViT）", "params": []},
+    "diffusion": {"label": "图像生成（Stable Diffusion / Flux）", "params": ["sd_model"]},
+    "speech": {"label": "语音识别 / 合成（Whisper / TTS）", "params": []},
+    "rl_sim": {"label": "强化学习 / 仿真（多环境并行）", "params": ["envs"]},
+    "cuda_dev": {"label": "CUDA / 算子开发和性能测试", "params": []},
     "multi_gpu": {"label": "多卡训练（DDP）", "params": []},
 }
 
@@ -67,6 +76,31 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         need = w * 1.2 + 0.8
         why.append(f"{b:g}B 模型 {q} 权重约 {w:.1f} GB，加 20% KV cache / 激活和约 0.8 GB 运行时开销")
         return need, why
+    if workload == "llm_serve":
+        b, q = float(p.get("model_b", 7)), p.get("quant", "fp16")
+        conc, ctx_k = max(1, int(float(p.get("concurrency") or 8))), max(1.0, float(p.get("ctx_k") or 8))
+        w = b * BYTES_PER_PARAM.get(q, 2.0)
+        # fp16 KV per token: ~0.13 MB at 8B with GQA (Llama-3-8B: 32 layers x 8 KV heads x 128 x 2 x 2 B),
+        # growing slower than the parameter count
+        kv = conc * ctx_k * 1024 * 0.13 * math.sqrt(max(b, 0.5) / 8) / 1024
+        why.append(f"{b:g}B {q} 权重约 {w:.1f} GB；{conc} 路并发 × {ctx_k:g}K 上下文的 KV cache 约 {kv:.1f} GB；"
+                   "加约 1.5 GB 运行时和激活")
+        return w + kv + 1.5, why
+    if workload == "embed_rag":
+        return 4.0, ["Embedding / 重排模型（bge-m3、bge-reranker 等）fp16 只有 1–3 GB，加批量推理的激活"]
+    if workload == "diffusion":
+        m = p.get("sd_model", "sdxl")
+        if m == "sd15":
+            return 5.0, ["SD 1.5 出图约 4 GB 显存（512×512，fp16）"]
+        if m == "sdxl":
+            return 10.0, ["SDXL 出图约 9 GB 显存（1024×1024，fp16，VAE 分块解码）"]
+        return math.inf, ["Flux 的 fp16 权重放不进一张卡：用 fp8 / GGUF 量化，文本编码器放到 CPU（offload），给整卡"]
+    if workload == "speech":
+        return 6.0, ["Whisper large-v3 fp16 约 4 GB，批量转写再加 1–2 GB；TTS 模型大多更小"]
+    if workload == "rl_sim":
+        return 4.0, ["策略网络一般很小，显存给几 GB 就够；瓶颈在 CPU 上跑的环境"]
+    if workload == "cuda_dev":
+        return math.inf, ["测算子性能要独占整卡：和别人共用一张卡时，对方的负载会干扰计时"]
     if workload == "llm_finetune":
         b, m = float(p.get("model_b", 7)), p.get("method", "qlora")
         if m == "full":
@@ -100,10 +134,32 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
     warnings: list[str] = []
     gpu: dict = {"count": 0, "mem_mib": 0, "sm_pct": 0}
 
-    if workload == "cpu_batch":
+    disk = 50
+    if workload == "light":
+        cpus, mem, disk = 0.25, 0.5, 10
+        reasons.append("最小规格：0.25 个 CPU、0.5 GB 内存，够开终端、装软件、写代码；闲着时几乎不花钱")
+        reasons.append("跑起来嫌慢可以随时改规格；内存不够时还能临时借（见置顶公告）")
+    elif workload == "web_service":
+        t = params.get("traffic", "low")
+        cpus, mem = {"low": (0.5, 1), "mid": (2, 4), "high": (4, 8)}.get(t, (0.5, 1))
+        disk = 20
+        reasons.append({"low": "个人网站、小 API、定时爬虫、聊天机器人：0.5 个 CPU、1 GB 内存足够",
+                        "mid": "每秒几十个请求、带数据库：2 线程、4 GB",
+                        "high": "每秒上百个请求或要跑多个服务：4 线程、8 GB"}.get(t, ""))
+        reasons.append("对外访问用实例页里映射的端口；不带 GPU")
+    elif workload == "cpu_batch":
         threads = int(params.get("threads") or 16)
         cpus, mem = threads, max(16, 2 * threads)
         reasons.append(f"{threads} 线程，每线程配 2 GB 内存；不带 GPU，按量只算 CPU 和内存")
+    elif workload == "data_science":
+        d = max(0.1, float(params.get("data_gb") or 2))
+        mem = max(4, int(math.ceil((3 * d + 2) / 4) * 4))
+        cpus = 4 if d < 5 else 8
+        disk = max(20, int(math.ceil((3 * d + 10) / 10) * 10))
+        reasons.append(f"pandas 读进内存后通常是文件大小的 2–3 倍，处理时还要复制：{d:g} GB 数据配 {mem} GB 内存")
+        reasons.append(f"{cpus} 线程：XGBoost / LightGBM / sklearn 的 n_jobs 能用满；不带 GPU")
+        if d > 30:
+            warnings.append("数据比较大：用 polars / DuckDB 或分块读取（chunksize），比整个读进 pandas 省很多内存")
     else:
         need, why = _gpu_need_gb(workload, params)
         reasons += why
@@ -142,30 +198,52 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
         cpus = max(4, math.ceil(per_card_cpu * card_equiv / 2) * 2)
         if workload == "cv_train":
             reasons.append("数据增强 / 解码吃 CPU：每张卡配约 10 个线程给 DataLoader")
+        if workload == "rl_sim":
+            envs = max(1, int(float(params.get("envs") or 16)))
+            cpus = max(4, int(math.ceil(envs / 2) * 2))
+            reasons.append(f"{envs} 个环境并行，每个环境一个线程（SubprocVecEnv / Isaac 之外的 CPU 仿真）")
+        if workload == "cuda_dev":
+            cpus = 8
+            reasons.append("8 线程：编译 CUDA / C++ 扩展时 make -j 能快不少")
         gpu_gb = card_equiv * card_gb
-        if workload in ("llm_infer", "llm_finetune"):
+        if workload in ("llm_infer", "llm_serve", "llm_finetune"):
             b = float(params.get("model_b", 7))
             # QLoRA quantizes on load from fp16 checkpoints; inference loads the stored precision
-            bpp = BYTES_PER_PARAM.get(params.get("quant", "fp16"), 2.0) if workload == "llm_infer" else 2.0
+            bpp = BYTES_PER_PARAM.get(params.get("quant", "fp16"), 2.0) if workload != "llm_finetune" else 2.0
             mem = max(16, math.ceil(bpp * b * 1.2 + 8))
             reasons.append(f"加载约 {bpp*b:.0f} GB 的权重需要同样大小的内存中转")
+        elif workload == "diffusion" and params.get("sd_model") == "flux":
+            mem = 48
+            reasons.append("Flux 的文本编码器（T5，约 9 GB）放在内存里跑，内存给 48 GB")
+        elif workload == "rl_sim":
+            mem = max(16, cpus)
         else:
             mem = max(16, math.ceil(gpu_gb * 2))
         mem = int(math.ceil(mem / 4) * 4)
         if "V100" in gpu_name or "Volta" in gpu_name:
-            warnings.append("V100 不支持 bf16：训练用 fp16 混合精度（torch.autocast(dtype=torch.float16) + GradScaler）")
+            if workload in ("llm_infer", "llm_serve", "embed_rag", "diffusion", "speech"):
+                warnings.append("V100 不支持 bf16：模型用 fp16 加载（torch_dtype=torch.float16），bf16 的权重也按 fp16 跑")
+            else:
+                warnings.append("V100 不支持 bf16：训练用 fp16 混合精度（torch.autocast(dtype=torch.float16) + GradScaler）")
             warnings.append("FlashAttention-2 需要 Ampere 及以上：transformers 里用 attn_implementation=\"sdpa\"")
             if workload == "llm_infer":
                 warnings.append("推理引擎先试 transformers 或 llama.cpp，它们支持 V100")
+            if workload == "llm_serve":
+                warnings.append("新版 vLLM 不支持 V100：多路并发服务用 llama.cpp 的 llama-server（-np 设并发数）"
+                                "或 LMDeploy（TurboMind 引擎支持 V100）")
 
-    disk = 50
-    if workload in ("llm_infer", "llm_finetune"):
+    if workload in ("llm_infer", "llm_serve", "llm_finetune"):
         b = float(params.get("model_b", 7))
-        wgb = b * (BYTES_PER_PARAM.get(params.get("quant", "fp16"), 2.0) if workload == "llm_infer" else 2.0)
+        wgb = b * (BYTES_PER_PARAM.get(params.get("quant", "fp16"), 2.0) if workload != "llm_finetune" else 2.0)
         disk = max(50, int(math.ceil((wgb * 2 + 20) / 10) * 10))
-        reasons.append(f"数据盘 {disk} GB：放权重（约 {wgb:.0f} GB）和检查点")
+        reasons.append(f"数据盘 {disk} GB：放权重（约 {wgb:.0f} GB）" + ("和检查点" if workload == "llm_finetune" else "，换模型时新旧两份都放得下"))
+    elif workload == "diffusion":
+        disk = 100
+        reasons.append("数据盘 100 GB：底模、LoRA 和出图结果")
 
-    spec = {"cpus": int(cpus), "mem_gb": int(mem), "gpu": gpu, "disk_gb": disk}
+    def num(x: float) -> int | float:
+        return int(x) if float(x).is_integer() else float(x)
+    spec = {"cpus": num(cpus), "mem_gb": num(mem), "gpu": gpu, "disk_gb": disk}
     return {"workload": workload, "label": WORKLOADS[workload]["label"], "spec": spec,
             "reasons": reasons, "warnings": warnings, **fits_now(spec, node)}
 
@@ -174,6 +252,9 @@ def fits_now(spec: dict, node: dict) -> dict:
     cap = node.get("capacity", {})
     blockers = []
     free_cpu = cap.get("cpus_total", 0) - cap.get("cpus_used", 0)
+    if spec["cpus"] >= 1:
+        # elastic CPU: whole cores of long-idle instances also take a new instance
+        free_cpu += cap.get("cpus_idle_lendable", 0)
     if spec["cpus"] < 1:
         # fractional: room on a shared core, or a new whole core (2 threads)
         if spec["cpus"] > cap.get("shared_room", 0) and free_cpu < 2:

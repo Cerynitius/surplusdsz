@@ -19,6 +19,22 @@ const PARAM_FIELDS: Record<string, { key: string; label: string; type: "number" 
     { key: "method", label: "方法", type: "select", options: [["qlora", "QLoRA（4-bit）"], ["lora", "LoRA（fp16）"], ["full", "全参数"]], def: "qlora" },
   ],
   train_small: [{ key: "model_m", label: "模型参数量（M）", type: "number", def: "100" }],
+  web_service: [
+    { key: "traffic", label: "访问量", type: "select", def: "low",
+      options: [["low", "个人 / 小工具"], ["mid", "每秒几十个请求"], ["high", "每秒上百个请求"]] },
+  ],
+  data_science: [{ key: "data_gb", label: "数据量（GB，文件大小）", type: "number", def: "2" }],
+  llm_serve: [
+    { key: "model_b", label: "模型参数量（B）", type: "number", def: "7" },
+    { key: "quant", label: "精度", type: "select", options: [["fp16", "fp16"], ["int8", "int8"], ["int4", "int4（GPTQ / AWQ / GGUF Q4）"]], def: "int4" },
+    { key: "concurrency", label: "同时服务几路", type: "number", def: "8" },
+    { key: "ctx_k", label: "每路上下文（K tokens）", type: "number", def: "8" },
+  ],
+  diffusion: [
+    { key: "sd_model", label: "模型", type: "select", def: "sdxl",
+      options: [["sd15", "SD 1.5"], ["sdxl", "SDXL"], ["flux", "Flux（量化 + offload）"]] },
+  ],
+  rl_sim: [{ key: "envs", label: "并行环境数", type: "number", def: "16" }],
 };
 
 function NewInstance() {
