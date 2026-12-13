@@ -10,17 +10,17 @@ from typing import Any
 
 WORKLOADS: dict[str, dict[str, Any]] = {
     "notebook": {"label": "Jupyter 调试 / 课程作业", "params": []},
-    "light": {"label": "轻量试用 / 学 Linux / 写代码", "params": []},
-    "web_service": {"label": "网站 / API 服务 / 爬虫 / 机器人", "params": ["traffic"]},
+    "light": {"label": "轻量试用 / 学 Linux（不带 GPU）", "params": []},
+    "web_service": {"label": "网站 / 后端 / 爬虫 / 机器人（不带 GPU）", "params": ["traffic"]},
     "cpu_batch": {"label": "数据预处理 / 编译 / 纯 CPU 计算", "params": ["threads"]},
-    "data_science": {"label": "数据分析（pandas / sklearn / XGBoost）", "params": ["data_gb"]},
-    "llm_infer": {"label": "大模型推理", "params": ["model_b", "quant"]},
-    "llm_serve": {"label": "大模型 API 服务（多路并发）", "params": ["model_b", "quant", "concurrency", "ctx_k"]},
+    "data_science": {"label": "表格数据分析（pandas / sklearn / XGBoost）", "params": ["data_gb"]},
+    "llm_infer": {"label": "大模型推理（自己用，单路）", "params": ["model_b", "quant"]},
+    "llm_serve": {"label": "大模型 API 服务（多人同时调用）", "params": ["model_b", "quant", "concurrency", "ctx_k"]},
     "llm_finetune": {"label": "大模型微调", "params": ["model_b", "method"]},
-    "embed_rag": {"label": "向量检索 / Embedding / RAG", "params": []},
+    "embed_rag": {"label": "Embedding / 向量检索 / 重排", "params": []},
     "train_small": {"label": "小模型训练（几千万到几亿参数）", "params": ["model_m"]},
     "cv_train": {"label": "视觉训练（ResNet / YOLO / ViT）", "params": []},
-    "diffusion": {"label": "图像生成（Stable Diffusion / Flux）", "params": ["sd_model"]},
+    "diffusion": {"label": "AI 出图（Stable Diffusion / Flux）", "params": ["sd_model"]},
     "speech": {"label": "语音识别 / 合成（Whisper / TTS）", "params": []},
     "rl_sim": {"label": "强化学习 / 仿真（多环境并行）", "params": ["envs"]},
     "cuda_dev": {"label": "CUDA / 算子开发和性能测试", "params": []},
@@ -75,6 +75,7 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         w = b * BYTES_PER_PARAM.get(q, 2.0)
         need = w * 1.2 + 0.8
         why.append(f"{b:g}B 模型 {q} 权重约 {w:.1f} GB，加 20% KV cache / 激活和约 0.8 GB 运行时开销")
+        why.append("按一个人用、一次一路估算；要给多人同时调用，选「大模型 API 服务」，它按并发路数和上下文算 KV cache")
         return need, why
     if workload == "llm_serve":
         b, q = float(p.get("model_b", 7)), p.get("quant", "fp16")
@@ -87,14 +88,16 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
                    "加约 1.5 GB 运行时和激活")
         return w + kv + 1.5, why
     if workload == "embed_rag":
-        return 4.0, ["Embedding / 重排模型（bge-m3、bge-reranker 等）fp16 只有 1–3 GB，加批量推理的激活"]
+        return 4.0, ["Embedding / 重排模型（bge-m3、bge-reranker 等）fp16 只有 1–3 GB，加批量推理的激活",
+                     "这里只算检索部分；RAG 里生成回答的大模型按「大模型推理」或「大模型 API 服务」另算"]
     if workload == "diffusion":
         m = p.get("sd_model", "sdxl")
+        why.append("这里按出图（推理）估算；训练 LoRA 显存约翻倍，SDXL 及以上要整卡")
         if m == "sd15":
-            return 5.0, ["SD 1.5 出图约 4 GB 显存（512×512，fp16）"]
+            return 5.0, why + ["SD 1.5 出图约 4 GB 显存（512×512，fp16）"]
         if m == "sdxl":
-            return 10.0, ["SDXL 出图约 9 GB 显存（1024×1024，fp16，VAE 分块解码）"]
-        return math.inf, ["Flux 的 fp16 权重放不进一张卡：用 fp8 / GGUF 量化，文本编码器放到 CPU（offload），给整卡"]
+            return 10.0, why + ["SDXL 出图约 9 GB 显存（1024×1024，fp16，VAE 分块解码）"]
+        return math.inf, why + ["Flux 的 fp16 权重放不进一张卡：用 fp8 / GGUF 量化，文本编码器放到 CPU（offload），给整卡"]
     if workload == "speech":
         return 6.0, ["Whisper large-v3 fp16 约 4 GB，批量转写再加 1–2 GB；TTS 模型大多更小"]
     if workload == "rl_sim":
@@ -138,6 +141,7 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
     if workload == "light":
         cpus, mem, disk = 0.25, 0.5, 10
         reasons.append("最小规格：0.25 个 CPU、0.5 GB 内存，够开终端、装软件、写代码；闲着时几乎不花钱")
+        reasons.append("要在 Jupyter 里跑带 GPU 的作业，选「Jupyter 调试 / 课程作业」（带 3 GB 显存）")
         reasons.append("跑起来嫌慢可以随时改规格；内存不够时还能临时借（见置顶公告）")
     elif workload == "web_service":
         t = params.get("traffic", "low")
@@ -158,6 +162,7 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
         disk = max(20, int(math.ceil((3 * d + 10) / 10) * 10))
         reasons.append(f"pandas 读进内存后通常是文件大小的 2–3 倍，处理时还要复制：{d:g} GB 数据配 {mem} GB 内存")
         reasons.append(f"{cpus} 线程：XGBoost / LightGBM / sklearn 的 n_jobs 能用满；不带 GPU")
+        reasons.append("这里按数据量配内存；如果是按线程数开的大批量处理（分词、转格式、编译），选「数据预处理 / 编译 / 纯 CPU 计算」")
         if d > 30:
             warnings.append("数据比较大：用 polars / DuckDB 或分块读取（chunksize），比整个读进 pandas 省很多内存")
     else:
