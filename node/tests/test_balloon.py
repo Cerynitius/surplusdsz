@@ -113,3 +113,60 @@ def test_small_loan_goes_back_when_nearly_idle():
 def test_small_loan_kept_while_still_used():
     a = Member("a", [23, 67], 1.5, 0, [24, 68], 0.0)
     assert plan([a], [24, 68], lambda c: 0, P)["a"] == [24, 68]
+
+
+def test_plan_never_lends_elastic_loans():
+    from surplus_node.balloon import Member, Params, plan
+    # owner o (idle) holds 0..7; threads 4..7 are loaned to a new instance g; hungry h borrows
+    o = Member("o", list(range(8)), 0.0, 99)
+    g = Member("g", [4, 5, 6, 7], 4.0, 0)
+    h = Member("h", [20, 21], 2.0, 0, pressure=0.5)
+    new = plan([o, g, h], [], lambda c: 0, Params(keep=2, step=8), no_lend={4, 5, 6, 7})
+    assert set(new["h"]).isdisjoint({4, 5, 6, 7}) and new["h"]          # h still gets o's other idle threads
+
+
+def test_state_update_alloc_only_touches_a_running_instance(tmp_path):
+    from surplus_node.state import Instance, State
+    st = State(tmp_path / "s.db")
+    i = Instance(id="a", name="a", spec={}, ports={}, password="x", created_at=0.0,
+                 alloc={"cpus": [1]}, running=True, container="c1")
+    st.save(i)
+    assert st.update_alloc("a", "c1", {"cpus": [2]}) and st.get("a").alloc == {"cpus": [2]}
+    i = st.get("a"); i.running = False; st.save(i)
+    assert not st.update_alloc("a", "c1", {"cpus": [3]}) and st.get("a").alloc == {"cpus": [2]}
+
+
+def test_elastic_move_skips_fractional_cores_and_caps_when_none_free(tmp_path, monkeypatch):
+    """Owner wakes: the guest moves to a whole core nobody holds (not a fractional tenant's), or,
+    with none left, is capped by cpu.max."""
+    from types import SimpleNamespace
+    from surplus_node import balloon as bm, docker_ops
+    from surplus_node.allocator import Allocation
+    from surplus_node.state import Instance, State
+    import threading
+    calls = []
+    monkeypatch.setattr(docker_ops, "docker", lambda *a, **k: calls.append(a))
+    core = lambda a, b: SimpleNamespace(threads=[a, b])
+    topo = SimpleNamespace(nodes={0: [core(0, 4), core(1, 5), core(2, 6), core(3, 7)]}, node_of=lambda c: 0)
+    st = State(tmp_path / "s.db")
+    def put(iid, alloc):
+        st.save(Instance(id=iid, name=iid, spec={}, ports={}, password="x", created_at=0.0,
+                         alloc=alloc, running=True, container="c-" + iid))
+    put("own", {"cpus": [0, 1, 4, 5], "mems": [0], "mem_gb": 1})
+    put("gst", {"cpus": [1, 5], "mems": [0], "mem_gb": 1, "loaned": [1, 5]})
+    put("frac", {"cpus": [2], "mems": [0], "mem_gb": 1, "cpu_quota": 0.25, "hold": [2, 6]})
+    mgr = SimpleNamespace(state=st, topo=topo, lock=threading.RLock(),
+                          alloc=SimpleNamespace(cpu_allocatable=list(range(8))),
+                          running_allocs=lambda: [Allocation.from_dict(i.alloc) for i in st.list()])
+    b = bm.Balloon.__new__(bm.Balloon)
+    b.manager, b.s, b.p = mgr, SimpleNamespace(cpu_squeezed_share=0.2), bm.Params()
+    b.squeezed, b._sib = {}, {0: (0, 4), 4: (0, 4), 1: (1, 5), 5: (1, 5), 2: (2, 6), 6: (2, 6), 3: (3, 7), 7: (3, 7)}
+    running = [i for i in st.list() if i.alloc.get("cpu_quota") is None]
+    b._elastic(running, {"own": 2.0, "gst": 2.0})
+    assert st.get("gst").alloc["cpus"] == [3, 7] and st.get("gst").alloc["loaned"] == []
+    # again, with core 3 now taken by someone else: no free core -> cap
+    put("gst", {"cpus": [1, 5], "mems": [0], "mem_gb": 1, "loaned": [1, 5]})
+    put("x", {"cpus": [3, 7], "mems": [0], "mem_gb": 1})
+    running = [i for i in st.list() if i.alloc.get("cpu_quota") is None]
+    b._elastic(running, {"own": 2.0, "gst": 2.0, "x": 0.0})
+    assert st.get("gst").alloc["cpus"] == [1, 5] and b.squeezed["gst"] == 0.4

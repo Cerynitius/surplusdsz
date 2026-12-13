@@ -68,6 +68,12 @@ class NodeSettings(BaseSettings):
     balloon_keep_threads: int = 2       # a lender always keeps this many of its own
     balloon_step: int = 4               # threads gained / returned per tick
     balloon_hungry_pressure: float = 0.10   # borrow only while tasks wait for CPU >= this share of the time
+    cpu_idle_after_s: float = 600.0     # elastic CPU: idle this long -> cores may go to new instances
+    # an instance on loaned cores whose owner is busy again and no free core to move to: cpu.max caps
+    # it at its other threads + this share of each such thread. cpu.weight alone does not work here:
+    # with core scheduling the two cookies alternate on the core about evenly whatever the weights
+    # (12-13: weight 30 -> owner 31 % of the shared threads, weight 1 -> still ~50 %)
+    cpu_squeezed_share: float = 0.2
     balloon_borrower_weight: int = 30   # cpu.weight while borrowing (owners 100): owner wins a lent thread at once
     # core scheduling (coresched.py): one cookie per instance, no two tenants on one core's hyperthreads
     coresched_enabled: bool = True

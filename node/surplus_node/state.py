@@ -107,6 +107,14 @@ class State:
                  i.note, i.created_at, i.started_at),
             )
 
+    def update_alloc(self, iid: str, container: str | None, alloc: dict) -> bool:
+        """Change only the allocation of a running instance (balloon thread): never writes back a
+        stale copy of the other fields, and does nothing once the instance stopped or restarted."""
+        with self.lock:
+            cur = self._db.execute("UPDATE instances SET alloc=? WHERE id=? AND running=1 AND container IS ?",
+                                   (json.dumps(alloc), iid, container))
+            return cur.rowcount == 1
+
     def delete(self, iid: str) -> None:
         with self.lock:
             self._db.execute("DELETE FROM instances WHERE id=?", (iid,))

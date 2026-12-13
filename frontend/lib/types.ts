@@ -230,6 +230,10 @@ export type Instance = {
     mem_limit_gb?: number;
     mem_borrowed_gb?: number;
     mem_used_gb?: number;
+    cpu_loaned_out?: number;
+    cpu_on_loan?: number;
+    cpu_squeezed?: boolean;
+    cpu_squeezed_cap?: number | null;
     mem_idle?: boolean; // elastic shrink: idle, part of the unused guarantee may be lent
     mem_idle_lendable_gb?: number;
   } | null;
@@ -293,6 +297,7 @@ export type NodeInfo = {
   numa_nodes: Record<string, number>;
   capacity: {
     cpus_total: number; cpus_used: number; cpus_free_by_node: Record<string, number>;
+    cpus_idle_lendable?: number; // whole cores of long-idle instances a new instance may take
     mem_total_gb: number; mem_used_gb: number;
   };
   gpus: NodeGpu[];

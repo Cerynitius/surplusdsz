@@ -81,7 +81,7 @@ def kept_threads(guaranteed: list[int], keep: int, siblings) -> set[int]:
 
 
 def plan(members: list[Member], free: list[int], node_of, p: Params,
-         siblings=_identity_core) -> dict[str, list[int]]:
+         siblings=_identity_core, no_lend: set[int] | frozenset = frozenset()) -> dict[str, list[int]]:
     """New borrowed set for every member (pure: no IO).
 
     `siblings(c)` gives every hardware thread of c's physical core (c included)."""
@@ -94,7 +94,7 @@ def plan(members: list[Member], free: list[int], node_of, p: Params,
         if m.id in lending:
             kept = kept_threads(m.guaranteed, p.keep, siblings)
             for c in m.guaranteed:
-                if c not in kept:
+                if c not in kept and c not in no_lend:     # no_lend: elastic-CPU loans
                     offered[c] = m.id
     guaranteed_owner = {c: m.id for m in members for c in m.guaranteed}
 
@@ -195,6 +195,8 @@ class Balloon:
         self.pressure: dict[str, float | None] = {}
         self._cpu: dict[str, tuple[float, int, int | None]] = {}   # iid -> (ts, usage_usec, psi_some_usec)
         self._scopes: dict[str, Path] = {}
+        self.idle_since: dict[str, float] = {}    # elastic CPU: below idle_cores since
+        self.squeezed: dict[str, float] = {}      # iid -> cpu.max cap (cores) while an owner of its loaned threads is busy
         self._sib: dict[int, tuple[int, ...]] = {
             t: tuple(c.threads) for cores in manager.topo.nodes.values() for c in cores for t in c.threads}
         self._stop = threading.Event()
@@ -244,7 +246,9 @@ class Balloon:
         return busy, pres
 
     # ---- control ------------------------------------------------------------
-    def _apply(self, scope: Path | None, container: str, cpus: list[int], borrowing: bool) -> None:
+    def _apply(self, scope: Path | None, container: str, cpus: list[int], borrowing: bool,
+               cap: float | None = None) -> None:
+        """cap: cpu.max in cores (elastic CPU, yielding to a busy owner); None = no cap."""
         want = format_cpulist(sorted(cpus))
         try:
             live = (scope / "cpuset.cpus").read_text().strip() if scope else None
@@ -258,11 +262,19 @@ class Balloon:
         except OSError:
             pass
         if scope is not None:
-            weight = str(self.s.balloon_borrower_weight if borrowing else 100)
+            weight = str(self.s.balloon_borrower_weight if borrowing or cap is not None else 100)
             f = scope / "cpu.weight"
             try:
                 if f.read_text().strip() != weight:
                     f.write_text(weight)
+            except OSError:
+                pass
+            want_max = (f"{max(1000, int(cap * docker_ops.CPU_PERIOD_US))} {docker_ops.CPU_PERIOD_US}"
+                        if cap is not None else f"max {docker_ops.CPU_PERIOD_US}")
+            f = scope / "cpu.max"
+            try:
+                if f.read_text().strip() != want_max:
+                    f.write_text(want_max)
             except OSError:
                 pass
 
@@ -278,9 +290,96 @@ class Balloon:
                 self.borrowed[inst.id] = [c for c in b if c not in cpus]
                 try:
                     self._apply(self._scopes.get(inst.id), inst.container,
-                                inst.alloc["cpus"] + self.borrowed[inst.id], bool(self.borrowed[inst.id]))
+                                inst.alloc["cpus"] + self.borrowed[inst.id], bool(self.borrowed[inst.id]),
+                                self.squeezed.get(inst.id))
                 except docker_ops.DockerError:
                     pass
+
+    # ---- elastic CPU ------------------------------------------------------------
+    def idle_threads(self) -> set[int]:
+        """Whole cores of whole-core instances idle for cpu_idle_after_s (they keep their first
+        balloon_keep_threads, rounded up to whole cores) that are not loaned out already: a new
+        instance may be placed there when free whole cores run out."""
+        now = time.time()
+        allocs = [i.alloc for i in self.manager.state.list() if i.running and i.alloc]
+        loaned = {c for a in allocs for c in (a.get("loaned") or [])}
+        out: set[int] = set()
+        for inst in self.manager.state.list():
+            a = inst.alloc
+            if not (inst.running and a) or a.get("cpu_quota") is not None or a.get("loaned"):
+                continue
+            since = self.idle_since.get(inst.id)
+            if since is None or now - since < self.s.cpu_idle_after_s:
+                continue
+            own = [c for c in a["cpus"] if c not in loaned]
+            kept = kept_threads(own, self.p.keep, self.siblings)
+            out |= {c for c in own if c not in kept}
+        # whole cores only
+        return {c for c in out if all(s in out for s in self.siblings(c))}
+
+    def _elastic(self, running: list, busy: dict[str, float]) -> None:
+        """Instances holding loaned threads: drop loans whose owner is gone; when an owner is busy
+        again, move off its threads to free whole cores, or (none free) yield by cpu.weight."""
+        owners: dict[int, str] = {}
+        for inst in running:
+            for c in inst.alloc["cpus"]:
+                if c not in (inst.alloc.get("loaned") or []):
+                    owners[c] = inst.id
+        # every running instance, fractional ones included (their whole core is theirs)
+        held = {c for a in self.manager.running_allocs() for c in a.held}
+        for inst in running:
+            loaned = list(inst.alloc.get("loaned") or [])
+            if not loaned:
+                self.squeezed.pop(inst.id, None)
+                continue
+            gone = [c for c in loaned if c not in owners]
+            awake = [c for c in loaned if c in owners and busy.get(owners[c], 0.0) >= self.p.wake_cores]
+            if not gone and not awake:
+                if self.squeezed.pop(inst.id, None) is not None:
+                    self.manager.state.event(inst.id, "cpu_unsqueezed", "owner idle again")
+                continue
+            alloc = dict(inst.alloc)
+            loaned = [c for c in loaned if c not in gone]
+            if awake:
+                want = sorted({s for c in awake for s in self.siblings(c)} & set(alloc["cpus"]))
+                free_cores = []
+                for node in sorted(self.manager.topo.nodes, key=lambda n: n not in alloc["mems"]):
+                    for core in self.manager.topo.nodes[node]:
+                        if all(t in self.manager.alloc.cpu_allocatable and t not in held for t in core.threads):
+                            free_cores.append(list(core.threads))
+                new = []
+                for core in free_cores:
+                    if len(new) >= len(want):
+                        break
+                    new += core
+                if len(new) >= len(want):
+                    new = new[:len(want)] if len(new) > len(want) else new
+                    alloc["cpus"] = sorted([c for c in alloc["cpus"] if c not in want] + new)
+                    alloc["mems"] = sorted({self.manager.topo.node_of(c) for c in alloc["cpus"]})
+                    loaned = [c for c in loaned if c not in want]
+                    held |= set(new)
+                    self.squeezed.pop(inst.id, None)        # cap goes; recomputed next tick if still needed
+                    try:
+                        docker_ops.docker("update", "--cpuset-mems", ",".join(map(str, alloc["mems"])),
+                                          "--cpuset-cpus", format_cpulist(alloc["cpus"]), inst.container, timeout=30)
+                    except docker_ops.DockerError as e:
+                        self.manager.state.event(inst.id, "cpu_move_failed", str(e)[:300])
+                        continue
+                    self.manager.state.event(inst.id, "cpu_moved",
+                                             f"owner of {len(want)} loaned threads is busy: moved to free cores")
+                else:
+                    cap = round(len(alloc["cpus"]) - len(want) * (1 - self.s.cpu_squeezed_share), 2)
+                    if self.squeezed.get(inst.id) != cap:
+                        if inst.id not in self.squeezed:
+                            self.manager.state.event(inst.id, "cpu_squeezed",
+                                                     f"owner of {len(want)} loaned threads is busy and no free core: "
+                                                     f"capped at {cap} CPUs until one frees up")
+                        self.squeezed[inst.id] = cap
+            alloc["loaned"] = loaned
+            if not loaned:
+                self.squeezed.pop(inst.id, None)
+            if self.manager.state.update_alloc(inst.id, inst.container, alloc):
+                inst.alloc = alloc
 
     def tick(self) -> None:
         with self.lock:
@@ -299,15 +398,38 @@ class Balloon:
                 self.busy[inst.id] = busy
                 self.pressure[inst.id] = pres
                 self.idle[inst.id] = self.idle.get(inst.id, 0) + 1 if busy < self.p.idle_cores else 0
+                if busy < self.p.idle_cores:
+                    self.idle_since.setdefault(inst.id, time.time())
+                else:
+                    self.idle_since.pop(inst.id, None)
                 members.append(Member(inst.id, list(inst.alloc["cpus"]), busy, self.idle[inst.id],
                                       list(self.borrowed.get(inst.id, [])), pres))
             ids = {m.id for m in members}
-            for d in (self.borrowed, self.idle, self.busy, self.pressure, self._cpu, self._scopes):
+            for d in (self.borrowed, self.idle, self.busy, self.pressure, self._cpu, self._scopes,
+                      self.idle_since, self.squeezed):
                 for k in [k for k in d if k not in ids]:
                     d.pop(k, None)
+            # elastic CPU: new instances on idle owners' cores move off (or yield) once owners wake.
+            # Moves pick free cores, so they run under the manager lock that start() allocates
+            # under (never two instances on one core); if a start is busy, try again next tick.
+            # Non-blocking: start() holds the manager lock and then calls release() (balloon lock).
+            if self.manager.lock.acquire(blocking=False):
+                try:
+                    fresh = {i.id: i for i in self.manager.state.list()}
+                    for inst in running:
+                        f = fresh.get(inst.id)
+                        if f is not None and f.running and f.container == inst.container:
+                            inst.alloc = f.alloc
+                    self._elastic(running, self.busy)
+                finally:
+                    self.manager.lock.release()
+            by_id = {i.id: i for i in running}
+            for m in members:
+                m.guaranteed = list(by_id[m.id].alloc["cpus"])
+            no_lend = {c for i in running for c in (i.alloc.get("loaned") or [])}
             allocated = {c for m in members for c in m.guaranteed} | shared_held
             free = [c for c in self.manager.alloc.cpu_allocatable if c not in allocated]
-            new = plan(members, free, self.manager.topo.node_of, self.p, self.siblings)
+            new = plan(members, free, self.manager.topo.node_of, self.p, self.siblings, no_lend)
             for inst in running:
                 b = new.get(inst.id, [])
                 if bool(b) != bool(self.borrowed.get(inst.id)):
@@ -315,7 +437,8 @@ class Balloon:
                                              f"borrowing {len(b)} threads" if b else "returned all borrowed threads")
                 self.borrowed[inst.id] = b
                 try:
-                    self._apply(scopes[inst.id], inst.container, list(inst.alloc["cpus"]) + b, bool(b))
+                    self._apply(scopes[inst.id], inst.container, list(inst.alloc["cpus"]) + b,
+                                bool(b), self.squeezed.get(inst.id))
                 except docker_ops.DockerError as e:
                     self.manager.state.event(inst.id, "balloon_apply_failed", str(e)[:300])
 
@@ -328,9 +451,24 @@ class Balloon:
         for inst in self.manager.state.list():
             if inst.id == iid and inst.alloc:
                 mine = set(inst.alloc["cpus"])
+        loaned_out = 0
+        my_loaned: list[int] = []
         if mine:
             lent = sum(1 for other, cs in self.borrowed.items() if other != iid for c in cs if c in mine)
+            for inst in self.manager.state.list():
+                if inst.running and inst.alloc:
+                    ln = inst.alloc.get("loaned") or []
+                    if inst.id == iid:
+                        my_loaned = ln
+                    else:
+                        loaned_out += sum(1 for c in ln if c in mine)
         pres = self.pressure.get(iid)
+        since = self.idle_since.get(iid)
         return {"borrowed_threads": len(b), "lent_threads": lent,
+                "cpu_loaned_out": loaned_out,                 # my idle cores given to a newer instance
+                "cpu_on_loan": len(my_loaned),                # my cores that belong to an idle instance
+                "cpu_squeezed": iid in self.squeezed,
+                "cpu_squeezed_cap": self.squeezed.get(iid),
+                "cpu_idle_s": round(time.time() - since) if since else 0,
                 "busy_threads": round(self.busy.get(iid, 0.0), 2),
                 "cpu_wait_pct": None if pres is None else round(100 * pres, 1)}

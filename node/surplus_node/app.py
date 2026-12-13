@@ -172,6 +172,8 @@ def _view(inst) -> dict:
 @app.get("/v1/node", dependencies=[Depends(auth)])
 def node():
     u = manager.alloc.usage(manager.running_allocs())
+    # elastic CPU: whole cores of long-idle instances a new instance may take when free cores run out
+    u["cpus_idle_lendable"] = len(manager.balloon.idle_threads()) if manager.balloon is not None else 0
     gpus = []
     for g in topo.gpus:
         used = u["gpu_used"][g.uuid]

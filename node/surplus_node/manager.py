@@ -164,8 +164,9 @@ class Manager:
             if gpu_mode == "none":
                 spec.gpu.count = 0
             prefer = Allocation.from_dict(inst.alloc) if inst.alloc else None
+            idle = self.balloon.idle_threads() if self.balloon is not None else frozenset()
             try:
-                alloc = self.alloc.allocate(spec, self.running_allocs(exclude=iid), prefer)
+                alloc = self.alloc.allocate(spec, self.running_allocs(exclude=iid), prefer, idle=idle)
             except AllocationError as e:
                 raise InstanceError(str(e), 409)
             if self.balloon is not None:

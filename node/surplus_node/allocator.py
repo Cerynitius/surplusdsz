@@ -102,6 +102,10 @@ class Allocation:
     # tenants run on it at once anyway, so a core gives fractional tenants 1.0 CPU in all)
     cpu_quota: float | None = None
     hold: list[int] = field(default_factory=list)
+    # elastic CPU: threads of cpus that belonged to an instance idle at allocation time. Their owner
+    # keeps them; when it wakes the balloon moves this instance to free cores (or lowers its
+    # cpu.weight until there are some), and once the owner stops they are simply ours
+    loaned: list[int] = field(default_factory=list)
 
     @property
     def held(self) -> list[int]:
@@ -119,7 +123,8 @@ class Allocation:
     def from_dict(cls, d: dict) -> "Allocation":
         return cls(cpus=list(d["cpus"]), mems=list(d["mems"]), mem_gb=num(d["mem_gb"]),
                    gpus=[GpuSlice.from_dict(g) for g in d.get("gpus", [])],
-                   cpu_quota=d.get("cpu_quota"), hold=list(d.get("hold") or []))
+                   cpu_quota=d.get("cpu_quota"), hold=list(d.get("hold") or []),
+                   loaned=list(d.get("loaned") or []))
 
 
 def slice_limits(memory_mib: int, share: int, slices: int, ctx_mib: int) -> tuple[int | None, int | None]:
@@ -222,7 +227,10 @@ class Allocator:
                 "whole_card": u["tenants"] == 0 and foreign < self.FOREIGN_WHOLE_MIB}
 
     # ---- allocation -----------------------------------------------------
-    def allocate(self, spec: Spec, allocs: list[Allocation], prefer: Allocation | None = None) -> Allocation:
+    def allocate(self, spec: Spec, allocs: list[Allocation], prefer: Allocation | None = None,
+                 idle: set[int] | frozenset = frozenset()) -> Allocation:
+        """`idle`: whole cores of instances idle for a while that a new whole-core instance may
+        take when free whole cores run out (elastic CPU; they go into Allocation.loaned)."""
         check_spec(spec.cpus, spec.mem_gb)
         u = self.usage(allocs)
         if u["mem_used_gb"] + spec.mem_gb > u["mem_total_gb"]:
@@ -234,9 +242,18 @@ class Allocator:
             cpus, hold = self._pick_shared(float(spec.cpus), u["shared_cores"], used, gpu_nodes, prefer)
             quota: float | None = float(spec.cpus)
         else:
-            cpus, hold, quota = self._pick_cpus(int(spec.cpus), used, gpu_nodes, prefer), [], None
+            hold, quota = [], None
+            try:
+                cpus = self._pick_cpus(int(spec.cpus), used, gpu_nodes, prefer)
+            except AllocationError:
+                soft = set(idle) - (set(prefer.cpus) if prefer else set())
+                if not soft:
+                    raise
+                cpus = self._pick_cpus(int(spec.cpus), used, gpu_nodes, None, soft=soft)
+        loaned = sorted(set(cpus) & set(idle)) if quota is None else []
         mems = sorted({self.topo.node_of(c) for c in cpus})
-        return Allocation(cpus=cpus, mems=mems, mem_gb=spec.mem_gb, gpus=gpus, cpu_quota=quota, hold=hold)
+        return Allocation(cpus=cpus, mems=mems, mem_gb=spec.mem_gb, gpus=gpus, cpu_quota=quota, hold=hold,
+                          loaned=loaned)
 
     def _pick_shared(self, quota: float, shared: dict[int, dict], used: set[int], gpu_nodes: list[int],
                      prefer: Allocation | None) -> tuple[list[int], list[int]]:
@@ -304,13 +321,14 @@ class Allocator:
             out.append(GpuSlice(uuid=g.uuid, index=g.index, mem_limit_mib=mem, sm_limit_pct=sm, frac=frac))
         return out
 
-    def _pick_cpus(self, n: int, used: set[int], gpu_nodes: list[int], prefer: Allocation | None) -> list[int]:
+    def _pick_cpus(self, n: int, used: set[int], gpu_nodes: list[int], prefer: Allocation | None,
+                   soft: set[int] = frozenset()) -> list[int]:
         # Whole physical cores only. Two tenants on the hyperthreads of one core could read
         # each other's data through the core (MDS / MMIO / TAA report "SMT vulnerable" on
         # this class of CPU), and core scheduling (coresched.py) would make them take turns,
         # so neither would get its guarantee. An odd request gets its core's other thread
         # too (billing follows the request, not the cpuset).
-        blocked = used | self.reserved_cpus
+        blocked = (used - soft) | self.reserved_cpus     # soft: idle owners' cores, used last
 
         def whole(core) -> bool:
             return all(t not in blocked for t in core.threads)
@@ -324,7 +342,8 @@ class Allocator:
                         keep += core.threads
             if len(keep) >= n:
                 return sorted(keep)
-        free_by_node = {node: [c for c in cores if whole(c)] for node, cores in self.topo.nodes.items()}
+        free_by_node = {node: sorted((c for c in cores if whole(c)), key=lambda c: any(t in soft for t in c.threads))
+                        for node, cores in self.topo.nodes.items()}
         all_gpu_nodes = {g.numa_node for g in self.topo.gpus}
 
         def node_order() -> list[int]:

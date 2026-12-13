@@ -54,7 +54,8 @@ const EVENT_LABEL: Record<string, string> = {
   resized: "改配置", start_failed: "开机失败", deleted: "释放", mount_failed: "数据盘挂载失败",
   image_saving: "开始保存镜像", image_saved: "镜像保存好了", image_failed: "镜像保存失败",
   guard_stopped: "内存不足被自动关机", guard_stopped_orphan: "内存不足被自动关机", guard_revoked_loan: "内存不足，收回借用的内存",
-  balloon_cpu: "核调度气球", balloon_mem: "内存气球", membal_revoked: "收回借用的内存", mem_idle: "空闲降配", mem_wake: "恢复全额", membal_made_room: "腾出内存",
+  balloon_cpu: "核调度气球", balloon_mem: "内存气球", membal_revoked: "收回借用的内存", mem_idle: "空闲降配", mem_wake: "恢复全额",
+  cpu_moved: "换到空闲核", cpu_squeezed: "让出借来的核", cpu_unsqueezed: "恢复优先级", cpu_move_failed: "换核失败", membal_made_room: "腾出内存",
   balloon_apply_failed: "核调度设置失败", membal_apply_failed: "内存气球设置失败", coresched_failed: "核调度设置失败",
   rootfs_quota: "系统盘上限", rootfs_quota_failed: "系统盘上限设置失败",
 };
@@ -66,6 +67,9 @@ function eventDetail(kind: string, detail: string | null | undefined): string {
   const t = (detail ?? "").trim();
   if (!t) return "";
   let m: RegExpMatchArray | null;
+  if (kind === "cpu_moved") return "借来的线程的原主人忙起来了，已换到空闲的核（不用重启）";
+  if (kind === "cpu_squeezed") return "借来的线程的原主人忙起来了，暂时没有空闲核：在这几个线程上让原主人优先（限制 CPU 配额），一有空闲核就换过去";
+  if (kind === "cpu_unsqueezed") return "原主人又闲下来了，解除限制";
   if (kind === "mem_idle") return "空闲 10 分钟：未用的保底内存有一半可暂借给别人，内存上限不变";
   if (kind === "mem_wake") return "忙起来了：保底内存重新全额预留，借出的部分收回";
   if (kind === "balloon_mem") {
@@ -171,6 +175,17 @@ export default function InstanceDetailPage() {
                 分到 NUMA 节点 {inst.alloc.mems.join(",")} 上的线程 {inst.alloc.cpus.join(",")}
                 {inst.alloc.cpu_quota != null ? `（和其他小实例共享，配额 ${inst.alloc.cpu_quota} 个 CPU）` : ""}
                 {inst.alloc.gpus.map((g) => ` · GPU${g.index} ${g.mem_limit_mib ? `${mib(g.mem_limit_mib)} / ${g.sm_limit_pct}% 算力` : "整卡"}`).join("")}
+              </p>
+            ) : null}
+            {running && inst.balloon?.cpu_loaned_out ? (
+              <p className="mt-1 text-xs text-muted">
+                CPU 空闲降配：{inst.balloon.cpu_loaned_out} 个闲着的线程暂让给了新开的实例；你一忙起来，对方会被换到别的空闲核，没有空闲核时它让你优先
+              </p>
+            ) : null}
+            {running && inst.balloon?.cpu_on_loan ? (
+              <p className="mt-1 text-xs text-muted">
+                {inst.balloon.cpu_on_loan} 个线程借自一个闲着的实例：它忙起来时你会被换到空闲核
+                {inst.balloon.cpu_squeezed ? `；它现在正忙而机器上没有空闲核，暂时限制在 ${inst.balloon.cpu_squeezed_cap} 个 CPU，一有空闲核就换过去并恢复` : ""}
               </p>
             ) : null}
             {running && inst.balloon && (inst.balloon.borrowed_threads || inst.balloon.lent_threads) ? (

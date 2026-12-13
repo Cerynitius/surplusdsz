@@ -138,7 +138,9 @@ function NewInstance() {
           </label>
           {cap ? (
             <p className="mt-2 text-xs text-muted">
-              现在空闲：{freeCpus}/{cap.cpus_total} 线程 · {freeMem}/{cap.mem_total_gb} GB 内存 ·{" "}
+              现在空闲：{freeCpus}/{cap.cpus_total} 线程
+              {cap.cpus_idle_lendable ? `（另有 ${cap.cpus_idle_lendable} 个闲置线程可借用：空闲整核不够时会用上，原主人忙起来时你会被换到别的空闲核）` : ""}
+              {" "}· {freeMem}/{cap.mem_total_gb} GB 内存 ·{" "}
               {gpus
                 .map((g) => (g.whole_taken ? `GPU${g.index} 整卡已占用` : `GPU${g.index} 剩 ${(g.free_mem_mib / 1024).toFixed(1)} GB / ${g.free_sm_pct}% 算力`))
                 .join("，") || "无 GPU"}

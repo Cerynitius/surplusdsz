@@ -272,3 +272,27 @@ def test_io_limits_follow_the_cpu_quota():
     assert io_limit_line(al.allocate(Spec(0.25, 0.5), []), "259:0") == "259:0 rbps=100000000 wbps=100000000 riops=10000 wiops=10000"
     assert io_limit_line(al.allocate(Spec(0.75, 1), []), "259:0") == "259:0 rbps=300000000 wbps=300000000 riops=30000 wiops=30000"
     assert io_limit_line(al.allocate(Spec(2, 2), []), "259:0") == "259:0 rbps=max wbps=max riops=max wiops=max"
+
+
+# ---- elastic CPU: idle owners' cores for new instances ----------------------------------------
+def test_new_instance_takes_idle_cores_only_when_free_cores_run_out():
+    al = mk()
+    # fill everything allocatable except nothing: 84 allocatable threads (88 - 4 reserved)
+    big = al.allocate(Spec(80, 8), [])
+    rest = al.allocate(Spec(4, 8), [big])
+    with pytest.raises(AllocationError):
+        al.allocate(Spec(4, 4), [big, rest])
+    idle = set(rest.cpus)                    # 'rest' has been idle for a while
+    g = al.allocate(Spec(4, 4), [big, rest], idle=idle)
+    assert set(g.cpus) == idle and g.loaned == sorted(idle)
+    # with free cores available nothing is loaned even if idle cores are offered
+    al2 = mk()
+    a = al2.allocate(Spec(8, 8), [])
+    b = al2.allocate(Spec(4, 4), [a], idle=set(a.cpus))
+    assert b.loaned == [] and set(b.cpus).isdisjoint(a.cpus)
+
+
+def test_loaned_survives_round_trip():
+    from surplus_node.allocator import Allocation
+    a = Allocation(cpus=[1, 45], mems=[0], mem_gb=4, loaned=[1, 45])
+    assert Allocation.from_dict(a.to_dict()).loaned == [1, 45]
