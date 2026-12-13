@@ -92,3 +92,38 @@ def test_small_instance_unused_loan_comes_back():
 def test_small_instance_near_its_limit_grows_a_quarter():
     a = m("a", 2, 2, 1.7, 1.7)
     assert plan_mem([a], 200 * GiB, FLOOR, MARGIN, P)[0]["a"] == int(2.5 * GiB)
+
+
+
+def test_big_instance_loan_is_in_proportion_without_absolute_cap():
+    # 128 GiB guarantee at its limit with lots of spare host memory: a loan beyond the old 64 GiB cap
+    p = MemParams(step=2 * GiB, max_factor=1.0)
+    a = m("a", 128, 200, 199.9, 199.5)
+    assert plan_mem([a], avail=600 * GiB, floor=FLOOR, margin=MARGIN, p=p)[0]["a"] == 202 * GiB
+    a = m("a", 128, 256, 255.9, 255.5)
+    assert plan_mem([a], avail=600 * GiB, floor=FLOOR, margin=MARGIN, p=p)[0]["a"] == 256 * GiB   # 1.0 x G
+
+
+def test_half_factor_caps_the_loan_at_half_the_guarantee():
+    p = MemParams(step=2 * GiB, max_factor=0.5)
+    a = m("a", 4, 5.5, 5.45, 5.4)
+    assert plan_mem([a], avail=200 * GiB, floor=FLOOR, margin=MARGIN, p=p)[0]["a"] == 6 * GiB
+    a = m("a", 4, 6, 5.95, 5.9)
+    assert plan_mem([a], avail=200 * GiB, floor=FLOOR, margin=MARGIN, p=p)[0]["a"] == 6 * GiB
+
+
+def test_idle_member_lends_half_its_unused_guarantee_and_wakes_back():
+    # host: 40 GiB available; floor 8 + margin 8 -> 24 GiB to work with.
+    # b: 32 GiB guarantee, idle, using 2 GiB -> 30 GiB unused guarantee
+    # a: 8 GiB, hungry at its limit
+    a = m("a", 8, 8, 7.9, 7.5)
+    b_busy = MemMember("b", 32 * GiB, 32 * GiB, 2 * GiB, 2 * GiB, 0.0, None, False)
+    lim, _ = plan_mem([a, b_busy], avail=40 * GiB, floor=FLOOR, margin=MARGIN, p=P)
+    assert lim["a"] == 8 * GiB                      # b's 30 GiB reserved in full: nothing to lend
+    b_idle = MemMember("b", 32 * GiB, 32 * GiB, 2 * GiB, 2 * GiB, 0.0, None, True)
+    lim, _ = plan_mem([a, b_idle], avail=40 * GiB, floor=FLOOR, margin=MARGIN, p=P)
+    assert lim["a"] == 10 * GiB and lim["b"] == 32 * GiB   # a borrows; b's own limit is untouched
+    # b wakes up while a holds the loan with page cache only: a is trimmed back
+    a2 = m("a", 8, 10, 9.9, 7.5)
+    lim, rev = plan_mem([a2, b_busy], avail=38 * GiB, floor=FLOOR, margin=MARGIN, p=P)
+    assert lim["a"] < 10 * GiB and lim["b"] == 32 * GiB

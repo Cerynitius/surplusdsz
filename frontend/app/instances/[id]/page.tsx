@@ -54,7 +54,7 @@ const EVENT_LABEL: Record<string, string> = {
   resized: "改配置", start_failed: "开机失败", deleted: "释放", mount_failed: "数据盘挂载失败",
   image_saving: "开始保存镜像", image_saved: "镜像保存好了", image_failed: "镜像保存失败",
   guard_stopped: "内存不足被自动关机", guard_stopped_orphan: "内存不足被自动关机", guard_revoked_loan: "内存不足，收回借用的内存",
-  balloon_cpu: "核调度气球", balloon_mem: "内存气球", membal_revoked: "收回借用的内存", membal_made_room: "腾出内存",
+  balloon_cpu: "核调度气球", balloon_mem: "内存气球", membal_revoked: "收回借用的内存", mem_idle: "空闲降配", mem_wake: "恢复全额", membal_made_room: "腾出内存",
   balloon_apply_failed: "核调度设置失败", membal_apply_failed: "内存气球设置失败", coresched_failed: "核调度设置失败",
   rootfs_quota: "系统盘上限", rootfs_quota_failed: "系统盘上限设置失败",
 };
@@ -66,6 +66,8 @@ function eventDetail(kind: string, detail: string | null | undefined): string {
   const t = (detail ?? "").trim();
   if (!t) return "";
   let m: RegExpMatchArray | null;
+  if (kind === "mem_idle") return "空闲 10 分钟：未用的保底内存有一半可暂借给别人，内存上限不变";
+  if (kind === "mem_wake") return "忙起来了：保底内存重新全额预留，借出的部分收回";
   if (kind === "balloon_mem") {
     if ((m = t.match(/^borrowing ([\d.]+) GB$/))) return `临时多借 ${m[1]} GB`;
     if (t === "returned borrowed memory") return "借用的内存已归还";
@@ -181,6 +183,11 @@ export default function InstanceDetailPage() {
             {running && inst.balloon?.mem_borrowed_gb ? (
               <p className="mt-1 text-xs text-muted">
                 内存气球：保底 {inst.balloon.mem_guaranteed_gb} GB，临时多借 {inst.balloon.mem_borrowed_gb} GB（宿主机内存紧张时收回，超出保底的进程可能被结束）
+              </p>
+            ) : null}
+            {running && inst.balloon?.mem_idle ? (
+              <p className="mt-1 text-xs text-muted">
+                空闲降配中：未用的保底内存里最多 {inst.balloon.mem_idle_lendable_gb} GB 可暂借给别人；内存上限不变，你一用 CPU 就恢复全额保底
               </p>
             ) : null}
             {inst.spec.image ? <p className="mt-1 text-xs text-muted">镜像 {inst.spec.image}</p> : null}

@@ -230,6 +230,8 @@ export type Instance = {
     mem_limit_gb?: number;
     mem_borrowed_gb?: number;
     mem_used_gb?: number;
+    mem_idle?: boolean; // elastic shrink: idle, part of the unused guarantee may be lent
+    mem_idle_lendable_gb?: number;
   } | null;
 };
 

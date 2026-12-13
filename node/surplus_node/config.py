@@ -77,8 +77,14 @@ class NodeSettings(BaseSettings):
     membal_interval_s: float = 1.0
     membal_step_gb: float = 2.0         # limit grows / shrinks by this much per tick
     membal_max_factor: float = 1.0      # borrowed memory <= this x guaranteed memory
-    membal_max_loan_gb: float = 64.0    # and never more than this per instance
+    membal_max_loan_gb: float = 0.0     # absolute cap per instance on top of that; 0 = none (owner 12-13: in proportion only)
     membal_margin_gb: float = 8.0       # kept free above the guard floor before lending
+    # elastic shrink: an instance under membal_idle_cores of CPU for membal_idle_after_s keeps only
+    # membal_idle_keep_frac of its unused guaranteed memory reserved (the rest may be lent, revocably);
+    # its memory.max stays at its guarantee, and it is back to the full reservation once busy
+    membal_idle_after_s: float = 600.0
+    membal_idle_cores: float = 0.05
+    membal_idle_keep_frac: float = 0.5
 
     model_config = SettingsConfigDict(env_prefix="SURPLUS_NODE_", env_file="/etc/surplus-node.env", extra="ignore")
 

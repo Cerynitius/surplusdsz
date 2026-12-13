@@ -13,8 +13,9 @@ counts G) and starts with memory.max = G. The balloon moves that limit L:
               or the cgroup stalls on memory (memory.pressure "some" >= hungry_pressure)
               while sitting at its limit
 
-Each tick a hungry instance grows by at most `step` (up to max_factor x G, at most
-max_loan_gb, and only while spare and the free memory of its own NUMA nodes allow).
+Each tick a hungry instance grows by at most `step` (a loan of up to max_factor x G, in proportion
+to its own size; max_loan_gb > 0 adds an absolute cap), and only while spare and the free memory
+of its own NUMA nodes allow.
 Loans go back in three stages, cheapest first:
 
   1. unused   - a limit well above what the instance uses comes down to usage + step
@@ -62,6 +63,7 @@ class MemMember:
     hard: int                         # current minus page cache and reclaimable slab
     pressure: float | None = None     # share of time some task stalled on memory (0..1)
     node_room: int | None = None      # free memory on the instance's NUMA nodes beyond their floor
+    idle: bool = False                # CPU idle for a while: part of its unused guarantee may be lent
 
 
 @dataclass
@@ -69,9 +71,10 @@ class MemParams:
     step: int = 2 * GiB
     slack: int = 256 * MiB
     max_factor: float = 1.0           # loan <= max_factor x G
-    max_loan: int = 64 * GiB
+    max_loan: int = 0                 # absolute cap on a loan; 0 = none (loan <= max_factor x G only)
     hungry_frac: float = 0.85
     hungry_pressure: float = 0.05
+    idle_keep_frac: float = 0.5       # an idle member keeps this share of its unused memory reserved
 
 
 def step_of(m: MemMember, p: MemParams) -> int:
@@ -100,8 +103,17 @@ def plan_mem(members: list[MemMember], avail: int, floor: int, margin: int, p: M
     lim = {m.id: max(m.limit, m.guaranteed) for m in members}
     revoked: list[str] = []
 
+    def reserved(m: MemMember) -> int:
+        """Memory m may still take without asking. An idle member (elastic shrink) only keeps
+        idle_keep_frac of it (at least a step): the rest may go out as loans, which are revocable,
+        so the moment it wakes it counts in full again and those loans come back (stages 2/3)."""
+        unused = max(0, lim[m.id] - m.current)
+        if not m.idle:
+            return unused
+        return min(unused, max(step_of(m, p), int(unused * p.idle_keep_frac)))
+
     def committed() -> int:
-        return sum(max(0, lim[m.id] - m.current) for m in members)
+        return sum(reserved(m) for m in members)
 
     # 1. unused loans come down to what is used plus a step (no process notices)
     for m in members:
@@ -140,7 +152,8 @@ def plan_mem(members: list[MemMember], avail: int, floor: int, margin: int, p: M
     if spare > 0:
         for m in sorted((m for m in members if hungry(m, p)),
                         key=lambda m: (-(m.pressure or 0.0), -(m.hard / max(1, lim[m.id])))):
-            cap = m.guaranteed + min(int(p.max_factor * m.guaranteed), p.max_loan)
+            loan = int(p.max_factor * m.guaranteed)
+            cap = m.guaranteed + (min(loan, p.max_loan) if p.max_loan > 0 else loan)
             inc = min(step_of(m, p), cap - lim[m.id], spare)
             if m.node_room is not None:
                 inc = min(inc, m.node_room)
@@ -212,11 +225,15 @@ class MemBalloon:
         self.floor_fn = floor_fn             # total bytes -> floor bytes (the guard's floor)
         self.p = MemParams(step=int(settings.membal_step_gb * GiB),
                            max_factor=settings.membal_max_factor,
+                           idle_keep_frac=settings.membal_idle_keep_frac,
                            max_loan=int(settings.membal_max_loan_gb * GiB))
         self.lock = threading.Lock()
         self.limits: dict[str, int] = {}
         self.last: dict[str, MemMember] = {}
         self._psi: dict[str, tuple[float, int]] = {}
+        self._cpu: dict[str, tuple[float, int]] = {}      # id -> (time, cpu usage_usec)
+        self._idle_since: dict[str, float] = {}
+        self.idle: dict[str, bool] = {}
         self._stop = threading.Event()
 
     def start(self) -> None:
@@ -258,7 +275,33 @@ class MemBalloon:
         if mems and nodes:
             total = sum(t for _, t in nodes.values()) or 1
             room = sum(max(0, nodes[n][0] - floor * nodes[n][1] // total) for n in mems if n in nodes)
-        return MemMember(inst.id, g, lim, cur, hard, pres, room)
+        return MemMember(inst.id, g, lim, cur, hard, pres, room, self._is_idle(inst, scope, hard, now))
+
+    def _is_idle(self, inst, scope: Path, hard: int, now: float) -> bool:
+        """Elastic shrink: idle = under membal_idle_cores of CPU for membal_idle_after_s. Waking
+        (CPU above that, or anonymous memory growing by a step) ends it at once."""
+        try:
+            usec = int(next(l.split()[1] for l in (scope / "cpu.stat").read_text().splitlines()
+                            if l.startswith("usage_usec")))
+        except (OSError, StopIteration, ValueError):
+            return False
+        last = self._cpu.get(inst.id)
+        self._cpu[inst.id] = (now, usec)
+        prev = self.last.get(inst.id)
+        busy = (usec - last[1]) / 1e6 / (now - last[0]) if last and now > last[0] else 1.0
+        grew = prev is not None and hard > prev.hard + step_of(prev, self.p)
+        if busy >= self.s.membal_idle_cores or grew:
+            self._idle_since.pop(inst.id, None)
+        else:
+            self._idle_since.setdefault(inst.id, now)
+        since = self._idle_since.get(inst.id)
+        idle = since is not None and now - since >= self.s.membal_idle_after_s
+        if idle != self.idle.get(inst.id, False):
+            self.idle[inst.id] = idle
+            self.manager.state.event(inst.id, "mem_idle" if idle else "mem_wake",
+                                     "idle: half of the unused guaranteed memory may be lent" if idle
+                                     else "busy again: the whole guarantee is reserved again")
+        return idle
 
     def _pin_swap(self, inst, scope: Path) -> None:
         """Instances get no swap (docker --memory-swap = --memory, i.e. memory.swap.max 0).
@@ -296,7 +339,7 @@ class MemBalloon:
                 members.append(m)
                 insts[m.id] = inst
         ids = {i.id for i in running}
-        for d in (self.limits, self.last, self._psi):
+        for d in (self.limits, self.last, self._psi, self._cpu, self._idle_since, self.idle):
             for k in [k for k in d if k not in ids]:
                 d.pop(k, None)
         return members, insts, floor
@@ -441,4 +484,6 @@ class MemBalloon:
         return {"mem_guaranteed_gb": round(m.guaranteed / GiB, 1), "mem_limit_gb": round(lim / GiB, 1),
                 "mem_borrowed_gb": round(max(0, lim - m.guaranteed) / GiB, 1),
                 "mem_used_gb": round(m.current / GiB, 2), "mem_hard_gb": round(m.hard / GiB, 2),
-                "mem_wait_pct": None if m.pressure is None else round(100 * m.pressure, 1)}
+                "mem_wait_pct": None if m.pressure is None else round(100 * m.pressure, 1),
+                "mem_idle": m.idle,
+                "mem_idle_lendable_gb": round(max(0, lim - m.current) * (1 - self.p.idle_keep_frac) / GiB, 1) if m.idle else 0}
