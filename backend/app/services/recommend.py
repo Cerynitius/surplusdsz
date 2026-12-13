@@ -81,12 +81,15 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         b, q = float(p.get("model_b", 7)), p.get("quant", "fp16")
         conc, ctx_k = max(1, int(float(p.get("concurrency") or 8))), max(1.0, float(p.get("ctx_k") or 8))
         w = b * BYTES_PER_PARAM.get(q, 2.0)
+        # same base as llm_infer (weights x 1.2 + 0.8 GB: the 20 % covers one stream's KV and activations),
+        # plus the KV cache beyond that 20 %, so 1 stream with a short context gives exactly llm_infer.
         # fp16 KV per token: ~0.13 MB at 8B with GQA (Llama-3-8B: 32 layers x 8 KV heads x 128 x 2 x 2 B),
         # growing slower than the parameter count
         kv = conc * ctx_k * 1024 * 0.13 * math.sqrt(max(b, 0.5) / 8) / 1024
-        why.append(f"{b:g}B {q} 权重约 {w:.1f} GB；{conc} 路并发 × {ctx_k:g}K 上下文的 KV cache 约 {kv:.1f} GB；"
-                   "加约 1.5 GB 运行时和激活")
-        return w + kv + 1.5, why
+        extra = max(0.0, kv - 0.2 * w)
+        why.append(f"{b:g}B {q} 权重约 {w:.1f} GB，和「大模型推理」一样先加 20% 和 0.8 GB 运行时开销")
+        why.append(f"{conc} 路并发 × {ctx_k:g}K 上下文的 KV cache 约 {kv:.1f} GB，超出那 20% 的部分（{extra:.1f} GB）另加")
+        return w * 1.2 + 0.8 + extra, why
     if workload == "embed_rag":
         return 4.0, ["Embedding / 重排模型（bge-m3、bge-reranker 等）fp16 只有 1–3 GB，加批量推理的激活",
                      "这里只算检索部分；RAG 里生成回答的大模型按「大模型推理」或「大模型 API 服务」另算"]
@@ -157,8 +160,8 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
         reasons.append(f"{threads} 线程，每线程配 2 GB 内存；不带 GPU，按量只算 CPU 和内存")
     elif workload == "data_science":
         d = max(0.1, float(params.get("data_gb") or 2))
-        mem = max(4, int(math.ceil((3 * d + 2) / 4) * 4))
         cpus = 4 if d < 5 else 8
+        mem = max(2 * cpus, int(math.ceil((3 * d + 2) / 4) * 4))     # at least 2 GB per thread, as CPU batch work
         disk = max(20, int(math.ceil((3 * d + 10) / 10) * 10))
         reasons.append(f"pandas 读进内存后通常是文件大小的 2–3 倍，处理时还要复制：{d:g} GB 数据配 {mem} GB 内存")
         reasons.append(f"{cpus} 线程：XGBoost / LightGBM / sklearn 的 n_jobs 能用满；不带 GPU")
@@ -221,7 +224,7 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
             mem = 48
             reasons.append("Flux 的文本编码器（T5，约 9 GB）放在内存里跑，内存给 48 GB")
         elif workload == "rl_sim":
-            mem = max(16, cpus)
+            mem = max(16, 2 * cpus)            # 2 GB per thread, as for CPU batch work
         else:
             mem = max(16, math.ceil(gpu_gb * 2))
         mem = int(math.ceil(mem / 4) * 4)
