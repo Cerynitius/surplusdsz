@@ -174,7 +174,11 @@ def fits_now(spec: dict, node: dict) -> dict:
     cap = node.get("capacity", {})
     blockers = []
     free_cpu = cap.get("cpus_total", 0) - cap.get("cpus_used", 0)
-    if spec["cpus"] > free_cpu:
+    if spec["cpus"] < 1:
+        # fractional: room on a shared core, or a new whole core (2 threads)
+        if spec["cpus"] > cap.get("shared_room", 0) and free_cpu < 2:
+            blockers.append("CPU 现在没有空的物理核，也没有共享核还放得下")
+    elif spec["cpus"] > free_cpu:
         blockers.append(f"CPU 线程现在只剩 {free_cpu}")
     free_mem = cap.get("mem_total_gb", 0) - cap.get("mem_used_gb", 0)
     if spec["mem_gb"] > free_mem:
@@ -202,7 +206,8 @@ def rightsize(spec: dict, usage: dict | None, node: dict) -> list[dict]:
     if not usage or usage.get("window_s", 0) < 900:
         return []
     out: list[dict] = []
-    cpus = int(spec["cpus"])
+    cpus = float(spec["cpus"])
+    cpus = int(cpus) if cpus.is_integer() else cpus   # fractional: 0.25 / 0.5 / 0.75
     cpu_p95 = usage["cpu_pct"]["p95"] / 100          # busy threads
     floor = 4 if (spec.get("gpu") or {}).get("count", 0) > 0 else 2
     if cpus > floor and cpu_p95 < 0.3 * cpus:
@@ -211,10 +216,13 @@ def rightsize(spec: dict, usage: dict | None, node: dict) -> list[dict]:
             out.append({"field": "cpus", "from": cpus, "to": new,
                         "why": f"CPU 95 分位只用到约 {cpu_p95:.1f} 个线程"})
     if usage["cpu_pct"]["p95"] > 90 * cpus:
-        out.append({"field": "cpus", "from": cpus, "to": cpus * 2, "why": "CPU 一直跑满，DataLoader 可能在拖 GPU"})
-    mem, peak = int(spec["mem_gb"]), usage["mem_gb"]["peak"]
+        to = 1 if cpus < 1 else cpus * 2
+        out.append({"field": "cpus", "from": cpus, "to": to, "why": "CPU 一直跑满，DataLoader 可能在拖 GPU"})
+    mem, peak = float(spec["mem_gb"]), usage["mem_gb"]["peak"]
+    mem = int(mem) if mem.is_integer() else mem
     if peak > 0.9 * mem:
-        out.append({"field": "mem_gb", "from": mem, "to": int(math.ceil(mem * 1.5 / 4) * 4),
+        to = mem * 2 if mem < 4 else int(math.ceil(mem * 1.5 / 4) * 4)
+        out.append({"field": "mem_gb", "from": mem, "to": int(to) if float(to).is_integer() else to,
                     "why": f"内存峰值 {peak:.1f} GB，接近上限，容易被 OOM 杀掉"})
     elif mem > 16 and peak < 0.4 * mem:
         new = max(8, int(math.ceil(peak * 1.6 / 4) * 4))

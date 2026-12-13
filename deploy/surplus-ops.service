@@ -1,0 +1,15 @@
+[Unit]
+Description=surplusdsz ops assistant (GLM): tickets, booking approvals, anomalies, idle GPU instances
+After=surplus-api.service
+Wants=surplus-api.service
+ConditionPathExists=/etc/surplus/ops-agent.key
+
+[Service]
+Type=oneshot
+User=surplus
+WorkingDirectory=/opt/surplus/api
+EnvironmentFile=/etc/surplus-api.env
+Environment=SURPLUS_OPS_STATE=/var/lib/surplus-api/ops-state.json
+ExecStart=/opt/surplus/api-venv/bin/python -m app.ops_agent
+TimeoutStartSec=20min
+Nice=10

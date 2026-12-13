@@ -5,11 +5,12 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { api } from "@/lib/api";
 import { btnGhost, btnPrimary, cn, fieldClass } from "@/lib/cn";
-import { DEFAULT_CARD_MIB, STATUS_LABEL, credits, gpuLabel, jupyterUrls, mib, specLine, sshCommands } from "@/lib/instances";
+import { CPU_MIN, DEFAULT_CARD_MIB, MEM_MIN, MEM_STEP, STATUS_LABEL, cpuLabel, gpuLabel, jupyterUrls, mib, specLine, sshCommands } from "@/lib/instances";
 import { GpuPicker } from "@/components/gpu-picker";
 import { SharingForm } from "@/components/sharing-form";
 import { SaveImage, StopAtControl } from "@/components/instance-tools";
 import { UsageCharts } from "@/components/usage-charts";
+import { InstanceFiles } from "@/components/instance-files";
 import { formatDateTime } from "@/lib/format";
 import type { GpuSpec, InstanceDetail, InstanceSpec, Stat } from "@/lib/types";
 
@@ -50,10 +51,50 @@ function Meter({ label, stat, total, fmt }: { label: string; stat: Stat; total: 
 
 const EVENT_LABEL: Record<string, string> = {
   created: "创建", started: "开机", stopped: "关机", force_stopped: "被强制关机", exited: "容器退出",
-  resized: "改配置", start_failed: "开机失败", deleted: "释放",
+  resized: "改配置", start_failed: "开机失败", deleted: "释放", mount_failed: "数据盘挂载失败",
   image_saving: "开始保存镜像", image_saved: "镜像保存好了", image_failed: "镜像保存失败",
-  guard_stopped: "内存不足被自动关机",
+  guard_stopped: "内存不足被自动关机", guard_stopped_orphan: "内存不足被自动关机", guard_revoked_loan: "内存不足，收回借用的内存",
+  balloon_cpu: "核调度气球", balloon_mem: "内存气球", membal_revoked: "收回借用的内存", membal_made_room: "腾出内存",
+  balloon_apply_failed: "核调度设置失败", membal_apply_failed: "内存气球设置失败", coresched_failed: "核调度设置失败",
+  rootfs_quota: "系统盘上限", rootfs_quota_failed: "系统盘上限设置失败",
 };
+// node bookkeeping nobody needs to read on the instance page
+const EVENT_HIDDEN = new Set(["swap_pinned"]);
+
+/** The node writes some event details in English / key=value form; show them in plain Chinese. */
+function eventDetail(kind: string, detail: string | null | undefined): string {
+  const t = (detail ?? "").trim();
+  if (!t) return "";
+  let m: RegExpMatchArray | null;
+  if (kind === "balloon_mem") {
+    if ((m = t.match(/^borrowing ([\d.]+) GB$/))) return `临时多借 ${m[1]} GB`;
+    if (t === "returned borrowed memory") return "借用的内存已归还";
+  }
+  if (kind === "rootfs_quota" && (m = t.match(/^system disk limit (\d+) GB/))) return `${m[1]} GB`;
+  if (kind === "balloon_cpu") {
+    if ((m = t.match(/^borrowing (\d+) threads$/))) return `临时借到 ${m[1]} 个空闲线程`;
+    if (t === "returned all borrowed threads") return "借用的线程已全部归还";
+  }
+  if (kind === "started" && t.startsWith("gpu_mode=")) {
+    const cpus = t.match(/cpus=([\d.]+)/)?.[1];
+    const mem = t.match(/mem=([\d.]+)G/)?.[1];
+    const gpus = [...t.matchAll(/\((\d+), (?:'whole'|(\d+)), (?:None|(\d+))\)/g)].map((g) =>
+      g[2] ? `GPU${g[1]} ${mib(Number(g[2]))} / ${g[3] ?? 100}% 算力` : `GPU${g[1]} 整卡`,
+    );
+    const parts = [cpus ? cpuLabel(cpus) : "", mem ? `${mem} GB 内存` : "", gpus.length ? gpus.join("、") : "无 GPU"];
+    if (t.includes("gpu_mode=none")) parts.push("无卡模式");
+    return parts.filter(Boolean).join(" · ");
+  }
+  if (kind === "resized") {
+    const cpus = t.match(/cpus'?[=:]\s*([\d.]+)/)?.[1];
+    const mem = t.match(/mem_gb'?[=:]\s*([\d.]+)/)?.[1];
+    const disk = t.match(/disk_gb'?[=:]\s*(\d+)/)?.[1];
+    if (cpus || mem || disk) {
+      return [cpus ? cpuLabel(cpus) : "", mem ? `${mem} GB 内存` : "", disk ? `数据盘 ${disk} GB` : ""].filter(Boolean).join(" · ");
+    }
+  }
+  return t;
+}
 
 export default function InstanceDetailPage() {
   const params = useParams<{ id: string }>();
@@ -101,6 +142,11 @@ export default function InstanceDetailPage() {
 
   return (
     <div className="space-y-6">
+      {inst.node_down_since ? (
+        <section className="border border-danger bg-white p-4 text-sm text-danger">
+          这台机器的节点程序从 {formatDateTime(inst.node_down_since)} 起连不上（{inst.node_error ?? "原因未知"}）：现在开不了、停不了实例，状态也可能是旧的。
+        </section>
+      ) : null}
       <section className="border border-line bg-white p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
@@ -121,33 +167,30 @@ export default function InstanceDetailPage() {
             {inst.alloc && running ? (
               <p className="mt-1 text-xs text-muted">
                 分到 NUMA 节点 {inst.alloc.mems.join(",")} 上的线程 {inst.alloc.cpus.join(",")}
+                {inst.alloc.cpu_quota != null ? `（和其他小实例共享，配额 ${inst.alloc.cpu_quota} 个 CPU）` : ""}
                 {inst.alloc.gpus.map((g) => ` · GPU${g.index} ${g.mem_limit_mib ? `${mib(g.mem_limit_mib)} / ${g.sm_limit_pct}% 算力` : "整卡"}`).join("")}
               </p>
             ) : null}
             {running && inst.balloon && (inst.balloon.borrowed_threads || inst.balloon.lent_threads) ? (
               <p className="mt-1 text-xs text-muted">
                 核调度气球：
-                {inst.balloon.borrowed_threads ? `临时借到 ${inst.balloon.borrowed_threads} 个空闲线程（不加钱，别人要用时收回）` : ""}
+                {inst.balloon.borrowed_threads ? `临时借到 ${inst.balloon.borrowed_threads} 个空闲线程（别人要用时收回）` : ""}
                 {inst.balloon.lent_threads ? `空闲中，${inst.balloon.lent_threads} 个线程暂借给别人（你一忙立刻收回）` : ""}
               </p>
             ) : null}
             {running && inst.balloon?.mem_borrowed_gb ? (
               <p className="mt-1 text-xs text-muted">
-                内存气球：保底 {inst.balloon.mem_guaranteed_gb} GB，临时多借 {inst.balloon.mem_borrowed_gb} GB（不加钱；宿主机内存紧张时收回，超出保底的进程可能被结束）
+                内存气球：保底 {inst.balloon.mem_guaranteed_gb} GB，临时多借 {inst.balloon.mem_borrowed_gb} GB（宿主机内存紧张时收回，超出保底的进程可能被结束）
               </p>
             ) : null}
             {inst.spec.image ? <p className="mt-1 text-xs text-muted">镜像 {inst.spec.image}</p> : null}
             {inst.note ? <p className="mt-2 text-sm text-danger">{inst.note}</p> : null}
           </div>
           {owner ? (
-          <div className="text-right">
-            <div className="text-lg font-semibold">{running ? `${credits(inst.hourly_rate, 3)} 积分/小时` : "已关机，不计费"}</div>
-            <div className="text-xs text-muted">
-              正常开机 {credits(d.price.total, 3)}/时 · 无卡开机 {credits(d.price_no_gpu.total, 3)}/时 · 累计 {credits(inst.total_cost)}
-            </div>
-            <div className="mt-3 flex justify-end gap-2">
+          <div>
+            <div className="flex flex-wrap gap-2">
               {running ? (
-                <button className={btnGhost} disabled={busy} onClick={() => run(() => api(`/api/v1/instances/${inst.id}/stop`, { method: "POST" }))}>
+                <button className={btnGhost} disabled={busy} onClick={() => window.confirm("关机会结束实例里正在跑的程序（系统盘和数据盘的文件都保留），确定关机？") && run(() => api(`/api/v1/instances/${inst.id}/stop`, { method: "POST" }))}>
                   关机
                 </button>
               ) : (
@@ -168,7 +211,7 @@ export default function InstanceDetailPage() {
             </div>
           </div>
           ) : (
-            <div className="text-right text-sm text-muted">
+            <div className="text-sm text-muted">
               {inst.owner_name} 共享给你：可以连接使用；开关机、改配置由对方操作
             </div>
           )}
@@ -187,11 +230,11 @@ export default function InstanceDetailPage() {
           <div className="mt-3 grid gap-4 sm:grid-cols-4">
             <label className="text-sm">
               CPU 线程
-              <input className={fieldClass} type="number" min="1" value={edit.cpus} onChange={(e) => setEdit({ ...edit, cpus: Number(e.target.value) })} />
+              <input className={fieldClass} type="number" min={CPU_MIN} step="any" value={edit.cpus} onChange={(e) => setEdit({ ...edit, cpus: Number(e.target.value) < CPU_MIN ? CPU_MIN : Number(e.target.value) })} />
             </label>
             <label className="text-sm">
               内存 GB
-              <input className={fieldClass} type="number" min="1" value={edit.mem_gb} onChange={(e) => setEdit({ ...edit, mem_gb: Number(e.target.value) })} />
+              <input className={fieldClass} type="number" min={MEM_MIN} step={MEM_STEP} value={edit.mem_gb} onChange={(e) => setEdit({ ...edit, mem_gb: Number(e.target.value) })} />
             </label>
             <label className="text-sm">
               数据盘 GB（只能扩）
@@ -236,7 +279,10 @@ export default function InstanceDetailPage() {
               </button>
               {inst.password ? <Copy text={inst.password} /> : null}
             </div>
-            {jupyterUrls(inst).map((url) => (
+            {inst.jupyter === false ? (
+              <div className="text-muted">JupyterLab：这个实例里没有装 Jupyter（精简测试镜像）。要用的话，可以用默认镜像新建实例，或者在实例里把 JupyterLab 装到 /opt/venv 以后重启实例。</div>
+            ) : null}
+            {(inst.jupyter === false ? [] : jupyterUrls(inst)).map((url) => (
               <div key={url}>
                 JupyterLab：
                 <a className="text-accent" href={url} target="_blank" rel="noreferrer">
@@ -248,7 +294,7 @@ export default function InstanceDetailPage() {
               自定义服务（TensorBoard 等）：实例里监听 6006 端口，外面访问 {inst.connect_hosts[0] ?? "<机器地址>"}:{inst.ports.app}
             </div>
             <div className="text-muted">
-              数据盘挂在 /root/data（{inst.data_disk ? `已用 ${inst.data_disk.used_gb} / ${inst.data_disk.size_gb} GB` : `${inst.spec.disk_gb} GB`}）；系统盘的改动关机后也保留。HF 下载默认走 hf-mirror，pip 默认走清华源。
+              数据盘挂在 /root/data（{inst.data_disk ? `已用 ${inst.data_disk.used_gb} / ${inst.data_disk.size_gb} GB` : `${inst.spec.disk_gb} GB`}）；系统盘的改动关机后也保留。HF 下载默认走 hf-mirror。pip 和 apt 默认先走这台机器上的本地缓存：同一个包任何实例下过一次，以后都直接从本机拿，上游是清华源。
             </div>
           </div>
         ) : (
@@ -256,11 +302,13 @@ export default function InstanceDetailPage() {
         )}
       </section>
 
+      {owner ? <InstanceFiles iid={inst.id} /> : null}
+
       {running && u ? (
         <section className="border border-line bg-white p-6">
           <h2 className="font-medium">用量（最近 {Math.round(u.window_s / 60)} 分钟）</h2>
           <div className="mt-4 space-y-4">
-            <Meter label="CPU" stat={{ ...u.cpu_pct, now: u.cpu_pct.now / 100, peak: u.cpu_pct.peak / 100 }} total={inst.alloc?.cpus.length ?? inst.spec.cpus} fmt={(v) => `${v.toFixed(1)} 线程`} />
+            <Meter label="CPU" stat={{ ...u.cpu_pct, now: u.cpu_pct.now / 100, peak: u.cpu_pct.peak / 100 }} total={inst.alloc?.cpu_quota ?? inst.alloc?.cpus.length ?? inst.spec.cpus} fmt={(v) => `${v.toFixed(inst.spec.cpus < 1 ? 2 : 1)} 线程`} />
             <Meter label="内存" stat={u.mem_gb} total={inst.alloc?.mem_gb ?? inst.spec.mem_gb} fmt={(v) => `${v.toFixed(1)} GB`} />
             {inst.alloc?.gpus.length ? (
               <>
@@ -268,7 +316,9 @@ export default function InstanceDetailPage() {
                 <Meter label="GPU 算力" stat={u.gpu_sm_pct} total={100} fmt={(v) => `${v.toFixed(0)}%`} />
               </>
             ) : null}
-            <p className="text-xs text-muted">系统盘已写入 {u.rootfs_gb} GB（建议不超过 50 GB，大文件放 /root/data）</p>
+            <p className="text-xs text-muted">{u.rootfs_limit_gb
+                ? `系统盘已用 ${u.rootfs_gb} / ${u.rootfs_limit_gb} GB（写满后报磁盘已满，大文件放 /root/data）`
+                : `系统盘已写入 ${u.rootfs_gb} GB（建议不超过 50 GB，大文件放 /root/data）`}</p>
           </div>
         </section>
       ) : null}
@@ -287,10 +337,9 @@ export default function InstanceDetailPage() {
             {d.suggestions.map((s) => (
               <li key={s.field + JSON.stringify(s.to)} className="flex flex-wrap items-center gap-3">
                 <span>
-                  {s.field === "cpus" ? `CPU ${s.from} → ${s.to} 线程` : s.field === "mem_gb" ? `内存 ${s.from} → ${s.to} GB` : `GPU ${gpuLabel(s.from as GpuSpec, cardMib)} → ${gpuLabel(s.to as GpuSpec, cardMib)}`}
+                  {s.field === "cpus" ? `CPU ${cpuLabel(s.from as number)} → ${cpuLabel(s.to as number)}` : s.field === "mem_gb" ? `内存 ${s.from} → ${s.to} GB` : `GPU ${gpuLabel(s.from as GpuSpec, cardMib)} → ${gpuLabel(s.to as GpuSpec, cardMib)}`}
                 </span>
                 <span className="text-muted">{s.why}</span>
-                <span className="text-muted">改后 {credits(s.rate_after, 3)} 积分/小时</span>
                 {!running ? (
                   <button className="text-accent" onClick={() => applySuggestion(s.field, s.to)}>
                     按这个改
@@ -325,11 +374,11 @@ export default function InstanceDetailPage() {
           ) : null}
         </div>
         <ul className="mt-3 space-y-1 text-sm">
-          {d.events.map((e) => (
-            <li key={e.ts + e.kind} className="flex gap-3">
-              <span className="text-muted">{formatDateTime(new Date(e.ts * 1000))}</span>
-              <span>{EVENT_LABEL[e.kind] ?? e.kind}</span>
-              <span className="text-muted">{e.detail}</span>
+          {d.events.filter((e) => !EVENT_HIDDEN.has(e.kind)).map((e) => (
+            <li key={e.ts + e.kind} className="flex flex-wrap gap-x-3">
+              <span className="shrink-0 text-muted">{formatDateTime(new Date(e.ts * 1000))}</span>
+              <span className="shrink-0">{EVENT_LABEL[e.kind] ?? e.kind}</span>
+              <span className="min-w-0 break-all text-muted">{eventDetail(e.kind, e.detail)}</span>
             </li>
           ))}
         </ul>

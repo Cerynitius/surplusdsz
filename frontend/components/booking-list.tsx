@@ -19,10 +19,12 @@ export function BookingList({
   rows,
   onChange,
   perspective,
+  empty = "暂无记录",
 }: {
   rows: Booking[];
   onChange: (next: Booking[]) => void;
   perspective: "host" | "renter";
+  empty?: string;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -41,7 +43,7 @@ export function BookingList({
   }
 
   if (rows.length === 0) {
-    return <p className="text-sm text-muted">暂无记录</p>;
+    return <p className="text-sm text-muted">{empty}</p>;
   }
 
   return (
@@ -49,6 +51,8 @@ export function BookingList({
       {error ? <p className="px-4 py-3 text-sm text-danger">{error}</p> : null}
       {rows.map((row) => {
         const kind = (row.machine_kind as MachineKind | null) ?? null;
+        const hostPending = perspective === "host" && row.status === "pending";
+        const cancellable = row.status === "pending" || row.status === "approved";
         return (
           <article key={row.id} className="border-b border-line px-4 py-4 last:border-b-0">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -60,6 +64,7 @@ export function BookingList({
                   {kind ? `${KIND_LABEL[kind]} · ` : ""}
                   {formatRange(row.start_at, row.end_at)}
                 </p>
+                {perspective === "host" || row.note ? (
                 <p className="mt-1 text-sm text-muted">
                   {perspective === "host" ? (
                     <>
@@ -71,6 +76,12 @@ export function BookingList({
                   ) : null}
                   {row.note ? `${perspective === "host" ? " · " : ""}${row.note}` : ""}
                 </p>
+                ) : null}
+                {row.decision_note ? (
+                  <p className="mt-1 text-sm text-muted">
+                    {row.status === "rejected" ? "拒绝原因" : "机主说明"}：{row.decision_note}
+                  </p>
+                ) : null}
                 {row.status === "pending" && (row.queue_ahead ?? 0) > 0 ? (
                   <p className="mt-1 text-sm text-[#9a3412]">
                     排队第 {(row.queue_ahead ?? 0) + 1} 位。先到先得，仅当前序申请未通过时才会考虑。
@@ -82,8 +93,9 @@ export function BookingList({
                 {row.auto_approved ? " · 自动" : ""}
               </span>
             </div>
+            {hostPending || cancellable ? (
             <div className="mt-3 flex flex-wrap gap-2 text-sm">
-              {perspective === "host" && row.status === "pending" ? (
+              {hostPending ? (
                 <>
                   <button
                     type="button"
@@ -106,7 +118,7 @@ export function BookingList({
                   ) : null}
                 </>
               ) : null}
-              {(row.status === "pending" || row.status === "approved") && (
+              {cancellable && (
                 <button
                   type="button"
                   disabled={busy === row.id}
@@ -117,6 +129,7 @@ export function BookingList({
                 </button>
               )}
             </div>
+            ) : null}
           </article>
         );
       })}

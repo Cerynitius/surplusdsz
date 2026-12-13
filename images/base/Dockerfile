@@ -36,4 +36,6 @@ RUN chmod +x /usr/local/bin/surplus-init \
 
 WORKDIR /root
 EXPOSE 22 8888 6006
+# the platform shows JupyterLab links only for images with surplus.jupyter="1"
+LABEL surplus.jupyter="1" surplus.title="PyTorch + CUDA 12.6 + JupyterLab（默认）"
 CMD ["/usr/local/bin/surplus-init"]

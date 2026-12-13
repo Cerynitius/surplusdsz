@@ -197,3 +197,70 @@ def test_restart_keeps_only_whole_cores_of_the_old_allocation():
     a = al.allocate(Spec(4, 4), [])
     again = al.allocate(Spec(4, 4), [], prefer=a)
     assert again.cpus == a.cpus
+
+
+# ---- fractional CPU / sub-GB memory -------------------------------------------------------
+def test_half_cpu_half_gb_gets_a_quota_on_one_thread_of_a_held_core():
+    a = mk().allocate(Spec(0.5, 0.5), [])
+    assert a.cpu_quota == 0.5 and len(a.cpus) == 1
+    assert sorted(a.held) == sorted([a.cpus[0], a.cpus[0] + 44]) or sorted(a.held) == sorted([a.cpus[0], a.cpus[0] - 44])
+    assert a.mem_mib == 512 and a.mems == [1]                 # CPU-only: off the GPU socket
+
+
+def test_fractional_instances_pack_onto_one_core_up_to_one_cpu():
+    al = mk()
+    a = al.allocate(Spec(0.5, 0.5), [])
+    b = al.allocate(Spec(0.25, 1), [a])
+    c = al.allocate(Spec(0.25, 1), [a, b])
+    assert a.cpus == b.cpus == c.cpus                         # 0.5 + 0.25 + 0.25 = 1.0
+    d = al.allocate(Spec(0.5, 1), [a, b, c])
+    assert d.cpus != a.cpus and set(d.held).isdisjoint(a.held)
+    u = al.usage([a, b, c, d])
+    assert u["cpus_used"] == 4                                # two whole cores held
+    assert u["shared_cores"][a.cpus[0]] == {"hold": sorted(a.held), "quota": 1.0, "tenants": 3}
+
+
+def test_whole_core_instances_never_land_on_a_shared_core():
+    al = mk()
+    a = al.allocate(Spec(0.5, 1), [])
+    for n in (1, 2, 8):
+        w = al.allocate(Spec(n, 4), [a])
+        assert set(w.cpus).isdisjoint(a.held)
+
+
+def test_fractional_restart_keeps_its_thread_when_it_still_fits():
+    al = mk()
+    a = al.allocate(Spec(0.5, 1), [])
+    b = al.allocate(Spec(0.5, 1), [a])
+    again = al.allocate(Spec(0.5, 1), [b], prefer=a)
+    assert again.cpus == a.cpus
+
+
+def test_resize_fractional_to_whole_and_back():
+    al = mk()
+    a = al.allocate(Spec(0.5, 1), [])
+    w = al.allocate(Spec(2, 2), [], prefer=a)
+    assert w.cpu_quota is None and len(w.cpus) == 2 and w.hold == []
+    f = al.allocate(Spec(0.75, 1), [], prefer=w)
+    assert f.cpu_quota == 0.75 and len(f.cpus) == 1
+
+
+@pytest.mark.parametrize("cpus,mem", [(0.1, 1), (0.3, 1), (1.5, 2), (0.5, 0.25), (1, 0.6), (0, 1)])
+def test_odd_sizes_are_refused(cpus, mem):
+    with pytest.raises(AllocationError):
+        mk().allocate(Spec(cpus, mem), [])
+
+
+def test_fractional_gpu_instance_stays_on_the_gpu_socket():
+    a = mk().allocate(Spec(0.5, 2, GpuRequest(1, 1)), [])
+    assert a.mems == [0] and a.cpu_quota == 0.5
+
+
+def test_spec_and_allocation_round_trip_keep_integers_integral():
+    from surplus_node.allocator import Allocation
+    assert Spec.from_dict({"cpus": 2.0, "mem_gb": 4.0}).to_dict()["cpus"] == 2
+    a = mk().allocate(Spec(0.5, 0.75), [])
+    b = Allocation.from_dict(a.to_dict())
+    assert b.cpu_quota == 0.5 and b.hold == a.hold and b.mem_gb == 0.75 and b.mem_mib == 768
+    old = Allocation.from_dict({"cpus": [1, 45], "mems": [0], "mem_gb": 4})   # before this change
+    assert old.cpu_quota is None and old.held == [1, 45] and old.mem_mib == 4096

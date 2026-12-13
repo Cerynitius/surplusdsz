@@ -5,7 +5,8 @@ import Link from "next/link";
 import { useAuth } from "@/components/auth-provider";
 import { ContactBlock } from "@/components/contact-block";
 import { MachineTable } from "@/components/machine-card";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, setToken } from "@/lib/api";
+import { encryptPassword, fetchPubKey } from "@/lib/login-crypto";
 import { btnGhost, btnPrimary, fieldClass } from "@/lib/cn";
 import type { Machine, User } from "@/lib/types";
 
@@ -68,6 +69,7 @@ export default function MePage() {
         </section>
       )}
 
+      <PasswordForm />
       <section>
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-base font-medium">机器</h2>
@@ -167,5 +169,64 @@ function ProfileForm({
         {pending ? "保存中" : "保存"}
       </button>
     </form>
+  );
+}
+
+function PasswordForm() {
+  const [open, setOpen] = useState(false);
+  const [oldPw, setOldPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [again, setAgain] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (newPw !== again) return setMsg({ ok: false, text: "两次输入的新密码不一样" });
+    if (newPw.length < 8) return setMsg({ ok: false, text: "新密码至少 8 位" });
+    setPending(true);
+    setMsg(null);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const pub = await fetchPubKey();
+        try {
+          const res = await api<{ access_token: string }>("/api/v1/auth/me/password", {
+            method: "POST",
+            body: JSON.stringify({ old_enc: encryptPassword(pub, oldPw, "pw_old"), new_enc: encryptPassword(pub, newPw, "pw_new") }),
+          });
+          setToken(res.access_token);
+          break;
+        } catch (e) {
+          if (attempt === 0 && (e as Error).message?.includes("登录密钥已更换")) continue;
+          throw e;
+        }
+      }
+      setOldPw(""); setNewPw(""); setAgain("");
+      setMsg({ ok: true, text: "密码已修改。其他设备上的登录已退出，需要用新密码重新登录。" });
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof ApiError ? err.message : "修改失败" });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="border border-line bg-white p-5">
+      <div className="flex items-center justify-between">
+        <h2 className="text-base font-medium">登录密码</h2>
+        <button type="button" className={btnGhost} onClick={() => { setOpen(!open); setMsg(null); }}>
+          {open ? "取消" : "修改密码"}
+        </button>
+      </div>
+      {open ? (
+        <form onSubmit={submit} className="mt-3 grid max-w-sm gap-3 text-sm">
+          <label>当前密码<input type="password" autoComplete="current-password" className={fieldClass} value={oldPw} onChange={(e) => setOldPw(e.target.value)} required /></label>
+          <label>新密码（8 到 128 位）<input type="password" autoComplete="new-password" className={fieldClass} value={newPw} onChange={(e) => setNewPw(e.target.value)} required /></label>
+          <label>再输一次新密码<input type="password" autoComplete="new-password" className={fieldClass} value={again} onChange={(e) => setAgain(e.target.value)} required /></label>
+          <div><button type="submit" className={btnPrimary} disabled={pending}>{pending ? "提交中" : "确认修改"}</button></div>
+        </form>
+      ) : null}
+      {msg ? <p className={msg.ok ? "mt-3 text-sm text-accent" : "mt-3 text-sm text-danger"}>{msg.text}</p> : null}
+    </section>
   );
 }

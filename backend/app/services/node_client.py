@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
 import urllib.request
@@ -30,6 +31,12 @@ def normalize_node_url(url: str) -> str:
         port = u.port
     except ValueError:
         raise ValueError("节点地址的端口不对")
+    try:
+        ip = ipaddress.ip_address(u.hostname)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved):
+        raise ValueError("节点地址不能是这类地址")
     host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
     return f"{u.scheme}://{host}" + (f":{port}" if port else "")
 
@@ -40,17 +47,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def call(machine: Machine, method: str, path: str, body: Any = None, timeout: float = 30) -> Any:
+def call(machine: Machine, method: str, path: str, body: Any = None, timeout: float = 30,
+         raw: bytes | None = None) -> Any:
+    """JSON body, or `raw` bytes (application/octet-stream, e.g. an upload chunk)."""
     if not machine.node_url or not machine.node_token:
         raise NodeError("这台机器没有配置节点程序", 409)
     try:
         base = normalize_node_url(machine.node_url)
     except ValueError as e:
         raise NodeError(str(e), 409)
-    data = json.dumps(body).encode() if body is not None else None
+    data = raw if raw is not None else json.dumps(body).encode() if body is not None else None
+    ctype = "application/octet-stream" if raw is not None else "application/json"
     req = urllib.request.Request(
         base + path, data=data, method=method,
-        headers={"Authorization": f"Bearer {machine.node_token}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {machine.node_token}", "Content-Type": ctype},
     )
     # the node is on the LAN / tailnet: never go through an HTTP proxy from the environment
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())

@@ -9,8 +9,8 @@ import threading
 import time
 from pathlib import Path
 
-from surplus_node import disks, docker_ops
-from surplus_node.allocator import Allocation, AllocationError, Allocator, Spec, slice_frac
+from surplus_node import disks, docker_ops, rootquota, vcpu
+from surplus_node.allocator import Allocation, AllocationError, Allocator, Spec, check_spec, slice_frac
 from surplus_node.config import NodeSettings
 from surplus_node.state import Instance, State
 from surplus_node.topology import Topology
@@ -51,6 +51,18 @@ class Manager:
         self.busy: dict[str, str] = {}
         self.balloon = None             # set by the app: takes lent threads back before allocation
         self.membal = None              # set by the app: takes lent memory back before allocation
+        vcpu.configure(settings.data_root)
+        # CPU trees of instances that kept running across a node restart (the balloon resyncs them
+        # with the live cpuset at its next tick)
+        for i in self.state.list():
+            if i.running and i.alloc and i.container:
+                try:
+                    a = Allocation.from_dict(i.alloc)
+                    vcpu.sync(i.container, a.cpus, a.mems, a.mem_mib << 20)
+                    if a.cpu_quota is not None:     # a start-up boost cut short by a node restart
+                        docker_ops.apply_quota(i.container, a)
+                except (OSError, docker_ops.DockerError):
+                    pass
 
     # ---- helpers --------------------------------------------------------
     def _inst_dir(self, iid: str) -> Path:
@@ -85,6 +97,10 @@ class Manager:
             raise InstanceError(f"数据盘 1–{self.s.max_disk_gb} GB")
         if spec.gpu.count > len(self.topo.gpus):
             raise InstanceError(f"这台机器只有 {len(self.topo.gpus)} 张卡")
+        try:
+            check_spec(spec.cpus, spec.mem_gb)
+        except AllocationError as e:
+            raise InstanceError(str(e))
         if spec.cpus > len(self.alloc.cpu_allocatable):
             raise InstanceError(f"这台机器最多分 {len(self.alloc.cpu_allocatable)} 个 CPU 线程")
         if spec.mem_gb > self.alloc.mem_allocatable_gb:
@@ -152,7 +168,7 @@ class Manager:
             except AllocationError as e:
                 raise InstanceError(str(e), 409)
             if self.balloon is not None:
-                self.balloon.release(alloc.cpus)
+                self.balloon.release(alloc.held)
             if self.membal is not None:
                 for rid in self.membal.make_room(alloc.mem_gb):
                     self.state.event(iid, "membal_made_room", f"开机前收回实例 {rid[:8]} 借用的内存")
@@ -179,7 +195,9 @@ class Manager:
                 stale = self._inst_dir(iid) / "hami" / "cudevshr.cache"
                 if stale.exists():
                     stale.unlink()
+                self._root_quota(iid, name)
                 docker_ops.start(name)
+                docker_ops.boot_boost(name, alloc)
             except docker_ops.DockerError as e:
                 self.state.event(iid, "start_failed", str(e))
                 raise InstanceError(f"容器启动失败：{e}", 500)
@@ -190,9 +208,36 @@ class Manager:
             inst.started_at = time.time()
             inst.note = None
             self.state.save(inst)
-            self.state.event(iid, "started", f"gpu_mode={gpu_mode} cpus={len(alloc.cpus)} "
+            self.state.event(iid, "started", f"gpu_mode={gpu_mode} cpus={alloc.cpu_quota if alloc.cpu_quota is not None else len(alloc.cpus)} "
                                              f"mem={alloc.mem_gb}G gpus={[(g.index, g.mem_limit_mib or 'whole', g.sm_limit_pct) for g in alloc.gpus]}")
             return inst
+
+    def rotate_password(self, iid: str) -> dict:
+        """New root password and Jupyter token (e.g. after the owner stops sharing)."""
+        with self.lock:
+            inst = self._get(iid)
+            self._not_busy(iid)
+            new = _password()
+            docker_ops.write_secret(self._inst_dir(iid), new)
+            name = inst.container or docker_ops.container_name(iid)
+            restarted, foreign_keys = False, []
+            if docker_ops.exists(name):
+                if not docker_ops.has_secret_mount(name):
+                    # made before the password file existed: its next start would set the old
+                    # password again from the environment, so recreate it then (disk kept)
+                    inst.container_gpus = ""
+                if inst.running and docker_ops.is_running(name):
+                    try:
+                        restarted, keys = docker_ops.rotate_password(name, new)
+                    except docker_ops.DockerError as e:
+                        raise InstanceError(f"改密码失败：{e}", 500)
+                    own = (inst.ssh_pubkey or "").strip()
+                    foreign_keys = [k for k in keys if k != own]
+            inst.password = new
+            self.state.save(inst)
+            self.state.event(iid, "password_rotated", "密码和 Jupyter 令牌已更换")
+            return {"password": new, "running": inst.running, "jupyter_restarted": restarted,
+                    "other_ssh_keys": len(foreign_keys)}
 
     def stop(self, iid: str, note: str | None = None) -> Instance:
         with self.lock:
@@ -312,6 +357,22 @@ class Manager:
                     raise InstanceError(f"删除镜像失败：{e}", 500)
             self.state.image_delete(image_id)
 
+    def _root_quota(self, iid: str, name: str) -> None:
+        """Hard system-disk limit where the filesystem allows it; never blocks a start."""
+        try:
+            note = rootquota.apply(iid, docker_ops.container_id(name), self.s.rootfs_soft_limit_gb)
+            if note:
+                self.state.event(iid, "rootfs_quota", note)
+        except Exception as e:
+            self.state.event(iid, "rootfs_quota_failed", repr(e)[:300])
+
+    def quota_all(self) -> None:
+        """At node start (e.g. right after the snapshots moved to XFS): every existing container."""
+        for inst in self.state.list():
+            name = inst.container or docker_ops.container_name(inst.id)
+            if docker_ops.exists(name):
+                self._root_quota(inst.id, name)
+
     def reconcile(self) -> None:
         """Mark instances whose container exited on its own (crash, `poweroff`, host reboot)."""
         with self.lock:
@@ -334,3 +395,7 @@ class Manager:
                 disks.mount(self.s.data_root, inst.id)
             except Exception as e:
                 self.state.event(inst.id, "mount_failed", repr(e)[:300])
+        # data disks and the XFS image holding the system disks (rootfs-xfs-migrate.sh)
+        failed = disks.direct_io_all(self.s.data_root, [str(rootquota.ROOTFS_IMAGE)])
+        if failed:
+            self.state.event(None, "loop_dio_failed", " ".join(failed))

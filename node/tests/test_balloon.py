@@ -102,3 +102,14 @@ def test_full_but_not_queueing_gets_nothing():
 def test_queue_gone_and_threads_unused_returns_a_step():
     b = Member("b", [0, 1, 2, 3], busy_cores=4.0, idle_ticks=0, borrowed=[4, 5, 6, 7], pressure=0.0)
     assert plan([b], free=[4, 5, 6, 7], node_of=node_of, p=P)["b"] == []
+
+
+def test_small_loan_goes_back_when_nearly_idle():
+    # 12-13: 2 own + 2 borrowed threads, busy 0.02 (Jupyter) never had 4 unused and kept the loan
+    a = Member("a", [23, 67], 0.02, 0, [24, 68], 0.0)
+    assert plan([a], [24, 68], lambda c: 0, P)["a"] == []
+
+
+def test_small_loan_kept_while_still_used():
+    a = Member("a", [23, 67], 1.5, 0, [24, 68], 0.0)
+    assert plan([a], [24, 68], lambda c: 0, P)["a"] == [24, 68]

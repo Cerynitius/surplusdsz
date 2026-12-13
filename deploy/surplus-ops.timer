@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the surplusdsz ops assistant every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target

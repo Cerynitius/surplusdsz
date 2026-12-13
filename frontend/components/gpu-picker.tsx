@@ -128,7 +128,7 @@ export function GpuPicker({
                 {p.label}
               </button>
             ))}
-            <span>按 {gpuFrac({ count: 1, mem_mib: mem, sm_pct: value.sm_pct }, cardMib, lim.ctx_mib).toFixed(2)} 张卡计价（显存、算力取占比大的那个）</span>
+            <span>占 {gpuFrac({ count: 1, mem_mib: mem, sm_pct: value.sm_pct }, cardMib, lim.ctx_mib).toFixed(2)} 张卡（显存、算力取占比大的那个）</span>
           </div>
           {best ? (
             <p className="text-xs text-muted">

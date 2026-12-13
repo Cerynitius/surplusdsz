@@ -1,0 +1,21 @@
+# Basic tools kept in the node's apt cache (apt-cacher-ng) so an instance installs them from this
+# machine, not from upstream. One package per line; aptwarm.sh fetches each with its dependencies
+# for every base image (surplus/base:*). Names that a release does not have are skipped.
+
+# shell and files
+ca-certificates curl wget git git-lfs openssh-client rsync vim nano less tree file jq
+zip unzip p7zip-full xz-utils zstd pigz aria2 tmux screen bash-completion man-db sudo locales tzdata
+sqlite3 cron
+
+# looking at the system
+htop btop iotop nvtop ncdu lsof strace gdb procps psmisc sysstat
+iproute2 iputils-ping dnsutils net-tools netcat-openbsd traceroute
+
+# building
+build-essential cmake ninja-build pkg-config autoconf automake libtool python3-dev python3-pip python3-venv
+
+# benchmarks (surplus-bench uses sysbench and fio)
+sysbench fio stress-ng iperf3
+
+# libraries common ML / vision code needs at run time
+ffmpeg libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 libopenblas-dev

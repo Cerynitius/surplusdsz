@@ -13,18 +13,34 @@ _hits: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 
 # (what, key kind) -> (max events, window seconds)
 LIMITS = {
-    ("login_fail", "email"): (8, 900),      # guessing one account's password
+    ("login_fail", "email_ip"): (8, 900),   # guessing one account's password from one address
+    # all addresses together: high enough that a stranger cannot lock the owner out cheaply
+    ("login_fail", "email"): (40, 900),
     ("login_fail", "ip"): (30, 900),
     ("login", "ip"): (60, 60),              # RSA + bcrypt per attempt: CPU
     ("register", "ip"): (10, 3600),
     ("register_fail", "ip"): (20, 3600),    # guessing invite codes
+    ("share_lookup", "user"): (30, 3600),   # instance sharing answers which emails exist
 }
 
 
 def client_ip(request: Request) -> str:
-    """The web server (Next.js on the same host) forwards for the browser; trust the
-    forwarded address only from a local peer."""
+    """The browser's address. Requests reach the API through Next.js on the same host; Next
+    passes the client's X-Forwarded-For on unchanged, so it is trusted only when nginx (which
+    overwrites it) vouches with the edge secret. Anything else, e.g. the tailnet straight to
+    Next's port, counts as the local peer."""
+    import hmac
+
+    from app.config import get_settings
+
     peer = request.client.host if request.client else ""
+    secret = get_settings().edge_secret
+    if secret:
+        if hmac.compare_digest(request.headers.get("x-surplus-edge", ""), secret):
+            fwd = request.headers.get("x-forwarded-for", "")
+            if fwd:
+                return fwd.split(",")[0].strip()[:64]
+        return peer
     if peer in ("127.0.0.1", "::1"):
         fwd = request.headers.get("x-forwarded-for", "")
         if fwd:

@@ -1,0 +1,10 @@
+[Unit]
+Description=surplusdsz: daily database backup
+
+[Timer]
+OnCalendar=*-*-* 04:10
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

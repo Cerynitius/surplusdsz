@@ -42,6 +42,7 @@ import signal
 import threading
 import time
 from dataclasses import dataclass
+import subprocess
 from pathlib import Path
 
 from surplus_node import docker_ops
@@ -73,13 +74,22 @@ class MemParams:
     hungry_pressure: float = 0.05
 
 
+def step_of(m: MemMember, p: MemParams) -> int:
+    """The member's step: p.step, but at most a quarter of its guarantee (at least 256 MiB).
+
+    A 2 GiB instance asked for a 2 GiB headroom was 'hungry' while idle and sat at 2x its
+    guarantee forever (12-13: a 2 GiB instance showed 4 GiB in htop right after start)."""
+    return max(256 * MiB, min(p.step, m.guaranteed // 4))
+
+
 def hungry(m: MemMember, p: MemParams) -> bool:
     # keep at least a step (or 1 - hungry_frac of the limit) of headroom above hard memory,
     # so an allocation of up to a step lands in lent memory instead of hitting the limit
-    if m.limit - m.hard < max((1 - p.hungry_frac) * m.limit, p.step):
+    st = step_of(m, p)
+    if m.limit - m.hard < max((1 - p.hungry_frac) * m.limit, st):
         return True
     return (m.pressure is not None and m.pressure >= p.hungry_pressure
-            and m.current >= m.limit - p.slack - p.step // 4)
+            and m.current >= m.limit - p.slack - st // 4)
 
 
 def plan_mem(members: list[MemMember], avail: int, floor: int, margin: int, p: MemParams,
@@ -97,9 +107,10 @@ def plan_mem(members: list[MemMember], avail: int, floor: int, margin: int, p: M
     for m in members:
         if lim[m.id] <= m.guaranteed or hungry(m, p):
             continue
-        need = max(m.current, int(m.hard / p.hungry_frac), m.hard + p.step)
-        if lim[m.id] - need > 2 * p.step:
-            lim[m.id] = max(m.guaranteed, need + p.step)
+        st = step_of(m, p)
+        need = max(m.current, int(m.hard / p.hungry_frac), m.hard + st)
+        if lim[m.id] - need > 2 * st:
+            lim[m.id] = max(m.guaranteed, need + st)
 
     spare = avail - committed() - floor - margin - revoke_need
     # 2. short on commitments: drop borrowers' page cache, biggest loan first
@@ -130,7 +141,7 @@ def plan_mem(members: list[MemMember], avail: int, floor: int, margin: int, p: M
         for m in sorted((m for m in members if hungry(m, p)),
                         key=lambda m: (-(m.pressure or 0.0), -(m.hard / max(1, lim[m.id])))):
             cap = m.guaranteed + min(int(p.max_factor * m.guaranteed), p.max_loan)
-            inc = min(p.step, cap - lim[m.id], spare)
+            inc = min(step_of(m, p), cap - lim[m.id], spare)
             if m.node_room is not None:
                 inc = min(inc, m.node_room)
             if inc < 256 * MiB:
@@ -229,7 +240,7 @@ class MemBalloon:
         cur = _read_int(scope / "memory.current")
         if cur is None:
             return None
-        g = int(inst.alloc["mem_gb"]) * GiB
+        g = int(float(inst.alloc["mem_gb"]) * GiB)
         lim = _read_int(scope / "memory.max") or g
         st = _kv(scope / "memory.stat")
         cache = st.get("active_file", 0) + st.get("inactive_file", 0) + st.get("slab_reclaimable", 0)
@@ -249,6 +260,27 @@ class MemBalloon:
             room = sum(max(0, nodes[n][0] - floor * nodes[n][1] // total) for n in mems if n in nodes)
         return MemMember(inst.id, g, lim, cur, hard, pres, room)
 
+    def _pin_swap(self, inst, scope: Path) -> None:
+        """Instances get no swap (docker --memory-swap = --memory, i.e. memory.swap.max 0).
+        runc never tells systemd about that limit, so every `systemctl daemon-reload` (package
+        installs, deploys) resets the scope to MemorySwapMax=infinity: the instance could then
+        swap onto the host and LXCFS shows it the host's whole swap. Put it back, and record it
+        in the scope unit so the next reload keeps it."""
+        f = scope / "memory.swap.max"
+        try:
+            if f.read_text().strip() == "0":
+                return
+        except OSError:
+            return
+        try:
+            subprocess.run(["systemctl", "set-property", "--runtime", scope.name, "MemorySwapMax=0"],
+                           capture_output=True, timeout=10)
+            if f.read_text().strip() != "0":
+                f.write_text("0")
+            self.manager.state.event(inst.id, "swap_pinned", "memory.swap.max reset to 0")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     def _collect(self):
         running = [i for i in self.manager.state.list() if i.running and i.alloc and i.container]
         total = int(self.manager.topo.mem_total_gb * GiB)
@@ -257,6 +289,8 @@ class MemBalloon:
         members, insts = [], {}
         for inst in running:
             scope = self._scope(inst)
+            if scope:
+                self._pin_swap(inst, scope)
             m = self._member(inst, scope, nodes, floor) if scope else None
             if m:
                 members.append(m)

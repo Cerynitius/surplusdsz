@@ -38,7 +38,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from surplus_node import docker_ops
+from surplus_node import docker_ops, vcpu
 from surplus_node.topology import format_cpulist, parse_cpulist
 
 
@@ -123,7 +123,9 @@ def plan(members: list[Member], free: list[int], node_of, p: Params,
         # a borrower with no queue left and >= step threads unused returns a step, whole cores last-in first
         have = len(m.guaranteed) + len(keep)
         calm = m.pressure is not None and m.pressure < p.hungry_pressure / 2
-        if keep and (have - m.busy_cores >= p.step) and (calm or m.busy_cores < 0.5 * have):
+        # (a loan smaller than a step goes back once one thread more than the loan sits unused:
+        #  12-13 a 2-thread instance holding 2 borrowed threads never had 4 unused and kept them)
+        if keep and (have - m.busy_cores >= min(p.step, len(keep) + 1)) and (calm or m.busy_cores < 0.5 * have):
             keep.sort(key=lambda c: (min(siblings(c)), c))      # drop whole cores
             keep = keep[:-p.step] if len(keep) > p.step else []
         new[m.id] = keep
@@ -250,6 +252,11 @@ class Balloon:
             live = None
         if live is None or parse_cpulist(live) != sorted(cpus):
             docker_ops.docker("update", "--cpuset-cpus", want, container, timeout=30)
+        # also after a node restart: the instance's /sys/devices/system/cpu follows the cpuset
+        try:
+            vcpu.sync(container, cpus, scope=scope)
+        except OSError:
+            pass
         if scope is not None:
             weight = str(self.s.balloon_borrower_weight if borrowing else 100)
             f = scope / "cpu.weight"
@@ -279,6 +286,10 @@ class Balloon:
         with self.lock:
             running = [i for i in self.manager.state.list() if i.running and i.alloc and i.container]
             members, scopes = [], {}
+            # fractional-CPU instances (a quota on a shared core) neither lend nor borrow; their
+            # whole core is still off limits to borrowers
+            shared_held = {c for i in running if i.alloc.get("cpu_quota") is not None for c in (i.alloc.get("hold") or i.alloc["cpus"])}
+            running = [i for i in running if i.alloc.get("cpu_quota") is None]
             for inst in running:
                 scope = self._scope_of(inst.id, inst.container)
                 scopes[inst.id] = scope
@@ -294,7 +305,7 @@ class Balloon:
             for d in (self.borrowed, self.idle, self.busy, self.pressure, self._cpu, self._scopes):
                 for k in [k for k in d if k not in ids]:
                     d.pop(k, None)
-            allocated = {c for m in members for c in m.guaranteed}
+            allocated = {c for m in members for c in m.guaranteed} | shared_held
             free = [c for c in self.manager.alloc.cpu_allocatable if c not in allocated]
             new = plan(members, free, self.manager.topo.node_of, self.p, self.siblings)
             for inst in running:

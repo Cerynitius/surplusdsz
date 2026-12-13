@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.database import get_db
 from app.deps import get_current_user
 from app.models import Booking, Machine, User
-from app.schemas.booking import BookingAs, BookingCreate, BookingCreateResult, BookingPublic
+from app.schemas.booking import BookingAs, BookingCreate, BookingCreateResult, BookingDecision, BookingPublic
 from app.services.booking import (
     BookingError,
     bookings_for_user,
@@ -46,6 +46,7 @@ def _to_public(db: Session, booking: Booking, auto_approved: bool = False) -> Bo
         end_at=booking.end_at,
         status=booking.status,  # type: ignore[arg-type]
         note=booking.note,
+        decision_note=booking.decision_note,
         decided_by=booking.decided_by,
         decided_at=booking.decided_at,
         created_at=booking.created_at,
@@ -108,12 +109,14 @@ def submit_booking(
 @router.post("/{booking_id}/approve", response_model=BookingPublic)
 def approve_booking(
     booking_id: UUID,
+    body: BookingDecision | None = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BookingPublic:
     booking = _load(db, booking_id)
     try:
-        decide_booking(db, booking, user.id, approve=True)
+        decide_booking(db, booking, user.id, approve=True, is_admin=user.is_admin,
+                       note=(body.note or "").strip() or None if body else None)
     except BookingError as exc:
         _raise(exc)
     return _to_public(db, _load(db, booking_id))
@@ -122,12 +125,14 @@ def approve_booking(
 @router.post("/{booking_id}/reject", response_model=BookingPublic)
 def reject_booking(
     booking_id: UUID,
+    body: BookingDecision | None = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BookingPublic:
     booking = _load(db, booking_id)
     try:
-        decide_booking(db, booking, user.id, approve=False)
+        decide_booking(db, booking, user.id, approve=False, is_admin=user.is_admin,
+                       note=(body.note or "").strip() or None if body else None)
     except BookingError as exc:
         _raise(exc)
     return _to_public(db, _load(db, booking_id))
@@ -141,7 +146,7 @@ def cancel(
 ) -> BookingPublic:
     booking = _load(db, booking_id)
     try:
-        cancel_booking(db, booking, user.id)
+        cancel_booking(db, booking, user.id, is_admin=user.is_admin)
     except BookingError as exc:
         _raise(exc)
     return _to_public(db, _load(db, booking_id))

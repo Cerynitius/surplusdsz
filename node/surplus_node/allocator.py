@@ -15,6 +15,31 @@ class AllocationError(Exception):
     pass
 
 
+def num(x) -> int | float:
+    """2.0 -> 2, 0.5 -> 0.5 (specs stay integers in JSON unless they are fractional)."""
+    f = float(x)
+    return int(f) if f.is_integer() else f
+
+
+# Below one CPU an instance gets a CPU quota (cpu.max) on a shared physical core instead of whole
+# threads; memory goes in quarter-GB steps from half a GB
+CPU_STEP, MIN_CPUS = 0.25, 0.25
+MEM_STEP, MIN_MEM_GB = 0.25, 0.5
+
+
+def check_spec(cpus: float, mem_gb: float) -> None:
+    if cpus < MIN_CPUS:
+        raise AllocationError(f"CPU 至少 {MIN_CPUS} 个")
+    if cpus < 1 and not (cpus / CPU_STEP).is_integer():
+        raise AllocationError(f"不到 1 个的 CPU 按 {CPU_STEP} 递增（0.25、0.5、0.75）")
+    if cpus > 1 and not float(cpus).is_integer():
+        raise AllocationError("1 个以上的 CPU 要是整数")
+    if mem_gb < MIN_MEM_GB:
+        raise AllocationError(f"内存至少 {MIN_MEM_GB} GB")
+    if not (mem_gb / MEM_STEP).is_integer():
+        raise AllocationError(f"内存按 {MEM_STEP} GB 递增")
+
+
 @dataclass
 class GpuRequest:
     """count > 1 means whole cards. For one card: mem_mib/sm_pct give a slice of any
@@ -28,8 +53,8 @@ class GpuRequest:
 
 @dataclass
 class Spec:
-    cpus: int
-    mem_gb: int
+    cpus: int | float           # < 1: a CPU quota on a shared core (0.25 steps)
+    mem_gb: int | float         # quarter-GB steps from 0.5
     gpu: GpuRequest = field(default_factory=GpuRequest)
     disk_gb: int = 50
     image: str = ""
@@ -38,7 +63,7 @@ class Spec:
     def from_dict(cls, d: dict) -> "Spec":
         g = d.get("gpu") or {}
         return cls(
-            cpus=int(d["cpus"]), mem_gb=int(d["mem_gb"]),
+            cpus=num(d["cpus"]), mem_gb=num(d["mem_gb"]),
             gpu=GpuRequest(int(g.get("count", 0)), share=int(g.get("share") or 0),
                            mem_mib=int(g.get("mem_mib") or 0), sm_pct=int(g.get("sm_pct") or 0)),
             disk_gb=int(d.get("disk_gb", 50)), image=str(d.get("image") or ""),
@@ -68,18 +93,33 @@ class GpuSlice:
 
 @dataclass
 class Allocation:
-    cpus: list[int]
+    cpus: list[int]             # cpuset
     mems: list[int]             # NUMA nodes for --cpuset-mems
-    mem_gb: int
+    mem_gb: int | float
     gpus: list[GpuSlice] = field(default_factory=list)
+    # fractional CPU: cpu.max quota in CPUs, and the whole core it shares with other fractional
+    # instances (its sibling thread stays idle: per-instance core-sched cookies would not let two
+    # tenants run on it at once anyway, so a core gives fractional tenants 1.0 CPU in all)
+    cpu_quota: float | None = None
+    hold: list[int] = field(default_factory=list)
+
+    @property
+    def held(self) -> list[int]:
+        """Threads nobody else may be given (whole-core tenants)."""
+        return self.hold or self.cpus
+
+    @property
+    def mem_mib(self) -> int:
+        return int(round(float(self.mem_gb) * 1024))
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Allocation":
-        return cls(cpus=list(d["cpus"]), mems=list(d["mems"]), mem_gb=int(d["mem_gb"]),
-                   gpus=[GpuSlice.from_dict(g) for g in d.get("gpus", [])])
+        return cls(cpus=list(d["cpus"]), mems=list(d["mems"]), mem_gb=num(d["mem_gb"]),
+                   gpus=[GpuSlice.from_dict(g) for g in d.get("gpus", [])],
+                   cpu_quota=d.get("cpu_quota"), hold=list(d.get("hold") or []))
 
 
 def slice_limits(memory_mib: int, share: int, slices: int, ctx_mib: int) -> tuple[int | None, int | None]:
@@ -105,6 +145,8 @@ class Allocator:
         self.reserved_mem_gb = reserved_mem_gb
         self.slices = gpu_slices            # only for the quarter/half presets and legacy `share`
         self.ctx_mib = gpu_ctx_mib          # per-tenant CUDA context memory HAMi does not count
+        # card uuid -> MiB used by processes outside any instance (monitor.FOREIGN_GPU_MIB)
+        self.foreign: dict[str, float] = {}
         self.min_mem = gpu_min_mem_mib
         self.min_sm = gpu_min_sm_pct
         self.max_tenants = gpu_max_tenants
@@ -119,7 +161,7 @@ class Allocator:
         return [c for c in self.topo.all_threads if c not in self.reserved_cpus]
 
     def usage(self, allocs: list[Allocation]) -> dict:
-        used_cpus = {c for a in allocs for c in a.cpus}
+        used_cpus = {c for a in allocs for c in a.held}
         gpu_used = self.gpu_usage(allocs)
         free_by_node = {
             n: sum(1 for c in cores for t in c.threads if t not in used_cpus and t not in self.reserved_cpus)
@@ -130,9 +172,23 @@ class Allocator:
             "cpus_used": len(used_cpus),
             "cpus_free_by_node": free_by_node,
             "mem_total_gb": self.mem_allocatable_gb,
-            "mem_used_gb": sum(a.mem_gb for a in allocs),
+            "mem_used_gb": num(sum(float(a.mem_gb) for a in allocs)),
+            "shared_cores": (sc := self.shared_cores(allocs)),
+            # most CPU quota one more fractional instance can still get on an existing shared core
+            "shared_room": round(max((1.0 - c["quota"] for c in sc.values()), default=0.0), 4),
             "gpu_used": gpu_used,
         }
+
+    @staticmethod
+    def shared_cores(allocs: list[Allocation]) -> dict[int, dict]:
+        """Thread fractional instances run on -> its core's threads and the quota handed out."""
+        out: dict[int, dict] = {}
+        for a in allocs:
+            if a.cpu_quota is not None and a.cpus:
+                c = out.setdefault(a.cpus[0], {"hold": sorted(a.held), "quota": 0.0, "tenants": 0})
+                c["quota"] = round(c["quota"] + a.cpu_quota, 4)
+                c["tenants"] += 1
+        return out
 
     def gpu_usage(self, allocs: list[Allocation]) -> dict[str, dict]:
         """Per card: memory taken (limits + context reserve), SM % promised, tenants,
@@ -152,27 +208,54 @@ class Allocator:
                     u["frac"] = round(u["frac"] + (s.frac or 0), 4)
         return out
 
+    FOREIGN_WHOLE_MIB = 512
+
     def gpu_free(self, card, u: dict) -> dict:
         """What one more slice on `card` can get."""
         if u["whole"] or u["tenants"] >= self.max_tenants:
             return {"mem_mib": 0, "sm_pct": 0, "whole_card": False}
-        return {"mem_mib": max(0, card.memory_mib - u["mem_mib"] - self.ctx_mib),
-                "sm_pct": max(0, 100 - u["sm_pct"]), "whole_card": u["tenants"] == 0}
+        # memory a job outside the platform holds on this card is not ours to give; such a card
+        # is not free as a whole card either (it is not ours alone)
+        foreign = int(self.foreign.get(card.uuid, 0))
+        return {"mem_mib": max(0, card.memory_mib - u["mem_mib"] - self.ctx_mib - foreign),
+                "sm_pct": max(0, 100 - u["sm_pct"]),
+                "whole_card": u["tenants"] == 0 and foreign < self.FOREIGN_WHOLE_MIB}
 
     # ---- allocation -----------------------------------------------------
     def allocate(self, spec: Spec, allocs: list[Allocation], prefer: Allocation | None = None) -> Allocation:
-        if spec.cpus < 1:
-            raise AllocationError("至少要 1 个 CPU 线程")
-        if spec.mem_gb < 1:
-            raise AllocationError("内存至少 1 GB")
+        check_spec(spec.cpus, spec.mem_gb)
         u = self.usage(allocs)
         if u["mem_used_gb"] + spec.mem_gb > u["mem_total_gb"]:
-            raise AllocationError(f"内存不够：还剩 {u['mem_total_gb'] - u['mem_used_gb']} GB，需要 {spec.mem_gb} GB")
+            raise AllocationError(f"内存不够：还剩 {num(u['mem_total_gb'] - u['mem_used_gb'])} GB，需要 {spec.mem_gb} GB")
         gpus = self._pick_gpus(spec.gpu, u["gpu_used"], prefer)
         gpu_nodes = [g.numa_node for g in self.topo.gpus if g.uuid in {s.uuid for s in gpus}]
-        cpus = self._pick_cpus(spec.cpus, {c for a in allocs for c in a.cpus}, gpu_nodes, prefer)
+        used = {c for a in allocs for c in a.held}
+        if spec.cpus < 1:
+            cpus, hold = self._pick_shared(float(spec.cpus), u["shared_cores"], used, gpu_nodes, prefer)
+            quota: float | None = float(spec.cpus)
+        else:
+            cpus, hold, quota = self._pick_cpus(int(spec.cpus), used, gpu_nodes, prefer), [], None
         mems = sorted({self.topo.node_of(c) for c in cpus})
-        return Allocation(cpus=cpus, mems=mems, mem_gb=spec.mem_gb, gpus=gpus)
+        return Allocation(cpus=cpus, mems=mems, mem_gb=spec.mem_gb, gpus=gpus, cpu_quota=quota, hold=hold)
+
+    def _pick_shared(self, quota: float, shared: dict[int, dict], used: set[int], gpu_nodes: list[int],
+                     prefer: Allocation | None) -> tuple[list[int], list[int]]:
+        """A fractional instance: a thread on a shared core with room for `quota`, else a new
+        whole core (first thread runs the tenants, the sibling stays idle)."""
+        fits = [t for t, c in shared.items() if c["quota"] + quota <= 1.0 + 1e-9]
+        if prefer and prefer.cpu_quota is not None and prefer.cpus and prefer.cpus[0] in fits:
+            return list(prefer.cpus), list(prefer.held)
+        all_gpu_nodes = {g.numa_node for g in self.topo.gpus}
+
+        def rank(t: int):
+            n = self.topo.node_of(t)
+            place = (n not in gpu_nodes) if gpu_nodes else (n in all_gpu_nodes)
+            return (place, -shared[t]["quota"], t)   # fullest core first: pack, keep cores whole
+        if fits:
+            t = min(fits, key=rank)
+            return [t], list(shared[t]["hold"])
+        core = self._pick_cpus(1, used, gpu_nodes, None)
+        return [min(core)], sorted(core)
 
     def normalize(self, req: GpuRequest, card_mib: int) -> tuple[int | None, int | None]:
         """(mem_limit_mib, sm_limit_pct) for one card; (None, None) = whole card."""

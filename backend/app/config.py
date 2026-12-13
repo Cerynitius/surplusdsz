@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     require_encrypted_password: bool = True
     max_images_per_user: int = 10
     public_app_url: str = "http://localhost:3000"
+    # nginx sends this in X-Surplus-Edge; only then is its X-Forwarded-For trusted (empty: trust
+    # X-Forwarded-For from a local peer, for development without nginx)
+    edge_secret: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""

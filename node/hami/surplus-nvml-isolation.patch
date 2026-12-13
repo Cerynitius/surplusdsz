@@ -1,0 +1,850 @@
+diff --git a/src/include/libnvml_hook.h b/src/include/libnvml_hook.h
+index 388e8fb..398f944 100644
+--- a/src/include/libnvml_hook.h
++++ b/src/include/libnvml_hook.h
+@@ -543,6 +543,16 @@ typedef enum {
+   NVML_OVERRIDE_ENUM(nvmlVgpuInstanceGetGpuInstanceId),
+   /** nvmlVgpuTypeGetGpuInstanceProfileId */
+   NVML_OVERRIDE_ENUM(nvmlVgpuTypeGetGpuInstanceProfileId),
++  /** nvmlDeviceGetComputeRunningProcesses_v3 */
++  NVML_OVERRIDE_ENUM(nvmlDeviceGetComputeRunningProcesses_v3),
++  /** nvmlDeviceGetGraphicsRunningProcesses_v3 */
++  NVML_OVERRIDE_ENUM(nvmlDeviceGetGraphicsRunningProcesses_v3),
++  /** nvmlDeviceGetMPSComputeRunningProcesses_v2 */
++  NVML_OVERRIDE_ENUM(nvmlDeviceGetMPSComputeRunningProcesses_v2),
++  /** nvmlDeviceGetMPSComputeRunningProcesses_v3 */
++  NVML_OVERRIDE_ENUM(nvmlDeviceGetMPSComputeRunningProcesses_v3),
++  /** nvmlDeviceGetRunningProcessDetailList */
++  NVML_OVERRIDE_ENUM(nvmlDeviceGetRunningProcessDetailList),
+   NVML_ENTRY_END
+ } NVML_OVERRIDE_ENUM_t;
+ 
+diff --git a/src/include/nvml_override.h b/src/include/nvml_override.h
+index 178e37c..0c595b5 100644
+--- a/src/include/nvml_override.h
++++ b/src/include/nvml_override.h
+@@ -25,4 +25,11 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v2(nvmlDevice_t device,
+ nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v2(
+     nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_v2_t *infos);
+ 
++/* The driver's full compute process list (nvmlProcessInfo_v1_t entries). The
++ * nvml* process hooks only show this container's processes; host PID
++ * detection must see the processes that are not registered yet. */
++nvmlReturn_t nvml_compute_processes_unfiltered(nvmlDevice_t device,
++                                               unsigned int *infoCount,
++                                               void *infos);
++
+ #endif
+\ No newline at end of file
+diff --git a/src/libvgpu.c b/src/libvgpu.c
+index 6cccce4..3fa572f 100644
+--- a/src/libvgpu.c
++++ b/src/libvgpu.c
+@@ -936,6 +936,16 @@ void* __dlsym_hook_section_nvml(void* handle, const char* symbol) {
+     DLSYM_HOOK_FUNC(nvmlVgpuInstanceGetGpuInstanceId);
+     /** nvmlVgpuTypeGetGpuInstanceProfileId */
+     DLSYM_HOOK_FUNC(nvmlVgpuTypeGetGpuInstanceProfileId);
++    /** nvmlDeviceGetComputeRunningProcesses_v3 */
++    DLSYM_HOOK_FUNC(nvmlDeviceGetComputeRunningProcesses_v3);
++    /** nvmlDeviceGetGraphicsRunningProcesses_v3 */
++    DLSYM_HOOK_FUNC(nvmlDeviceGetGraphicsRunningProcesses_v3);
++    /** nvmlDeviceGetMPSComputeRunningProcesses_v2 */
++    DLSYM_HOOK_FUNC(nvmlDeviceGetMPSComputeRunningProcesses_v2);
++    /** nvmlDeviceGetMPSComputeRunningProcesses_v3 */
++    DLSYM_HOOK_FUNC(nvmlDeviceGetMPSComputeRunningProcesses_v3);
++    /** nvmlDeviceGetRunningProcessDetailList */
++    DLSYM_HOOK_FUNC(nvmlDeviceGetRunningProcessDetailList);
+     return NULL;
+ }
+ 
+diff --git a/src/nvml/hook.c b/src/nvml/hook.c
+index af248af..8a7b40c 100644
+--- a/src/nvml/hook.c
++++ b/src/nvml/hook.c
+@@ -252,6 +252,11 @@ entry_t nvml_library_entry[] = {
+     {.name = "nvmlDeviceSetTemperatureThreshold"},
+     {.name = "nvmlVgpuInstanceGetGpuInstanceId"},
+     {.name = "nvmlVgpuTypeGetGpuInstanceProfileId"},
++    {.name = "nvmlDeviceGetComputeRunningProcesses_v3"},
++    {.name = "nvmlDeviceGetGraphicsRunningProcesses_v3"},
++    {.name = "nvmlDeviceGetMPSComputeRunningProcesses_v2"},
++    {.name = "nvmlDeviceGetMPSComputeRunningProcesses_v3"},
++    {.name = "nvmlDeviceGetRunningProcessDetailList"},
+ };
+ 
+ pthread_once_t init_virtual_map_pre_flag = PTHREAD_ONCE_INIT;
+diff --git a/src/nvml/nvml_entry.c b/src/nvml/nvml_entry.c
+index fd36c70..5246227 100644
+--- a/src/nvml/nvml_entry.c
++++ b/src/nvml/nvml_entry.c
+@@ -1,8 +1,174 @@
+ #include <pthread.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/time.h>
+ #include "include/nvml_prefix.h"
+ #include "include/libnvml_hook.h"
+ #include "include/utils.h"
++#include "multiprocess/multiprocess_memory_limit.h"
++
++/*
++ * Process isolation. Inside the container NVML lists only the container's own
++ * processes, so other tenants' and host processes stay invisible. A process is
++ * the container's own when it holds a slot in the container's shared region,
++ * matched the way the utilization watcher matches NVML samples (host PID, or
++ * the own-namespace PID on drivers that translate it). Returns the process's
++ * PID in the container, or 0 when it is not the container's.
++ */
++static unsigned int nvml_own_pid(unsigned int pid) {
++  shrreg_proc_slot_t *slot;
++
++  if (pid == 0) {
++    return 0;
++  }
++  ensure_initialized();
++  slot = find_proc_by_hostpid((int)pid);
++  return slot != NULL ? (unsigned int)slot->pid : 0;
++}
++
++/* Fills buf with at most *count entries; on NVML_ERROR_INSUFFICIENT_SIZE sets
++ * *count to the number needed, like the NVML process queries do. */
++typedef nvmlReturn_t (*process_query_t)(void *ctx, nvmlDevice_t device,
++                                        unsigned int *count, void *buf);
++
++typedef nvmlReturn_t (*process_list_fn_t)(nvmlDevice_t device,
++                                          unsigned int *count, void *buf);
++
++/* ctx is a driver function taking (device, count, buffer). */
++static nvmlReturn_t query_process_list(void *ctx, nvmlDevice_t device,
++                                       unsigned int *count, void *buf) {
++  return ((process_list_fn_t)ctx)(device, count, buf);
++}
++
++/*
++ * Runs the query into a private buffer and hands the caller only the entries
++ * of this container's processes (pid at pid_offset in entries of stride
++ * bytes), so neither foreign processes nor their number reach it. The pids
++ * handed out are the container's, as ps shows them there, which also lets
++ * nvidia-smi name the processes in its table.
++ */
++static nvmlReturn_t filter_own_processes(process_query_t query, void *ctx,
++                                         nvmlDevice_t device,
++                                         unsigned int *count, void *out,
++                                         size_t stride, size_t pid_offset) {
++  unsigned int capacity, found = 0, kept = 0, i;
++  nvmlReturn_t res = NVML_ERROR_UNKNOWN;
++  char *buf = NULL;
++  int attempt;
++
++  if (ctx == NULL) {
++    return NVML_ERROR_FUNCTION_NOT_FOUND;
++  }
++  if (count == NULL) {
++    return NVML_ERROR_INVALID_ARGUMENT;
++  }
++  capacity = *count > 64 ? *count : 64;
++  for (attempt = 0; attempt < 4; attempt++) {
++    buf = malloc((size_t)capacity * stride);
++    if (buf == NULL) {
++      return NVML_ERROR_UNKNOWN;
++    }
++    found = capacity;
++    res = query(ctx, device, &found, buf);
++    if (res != NVML_ERROR_INSUFFICIENT_SIZE) {
++      break;
++    }
++    free(buf);
++    buf = NULL;
++    // Processes can start between two calls.
++    capacity = found + 16;
++  }
++  if (res != NVML_SUCCESS) {
++    free(buf);
++    return res;
++  }
++  if (found > capacity) {
++    found = capacity;
++  }
++  for (i = 0; i < found; i++) {
++    const char *entry = buf + (size_t)i * stride;
++    unsigned int pid;
++
++    memcpy(&pid, entry + pid_offset, sizeof(pid));
++    pid = nvml_own_pid(pid);
++    if (pid == 0) {
++      continue;
++    }
++    if (out != NULL && kept < *count) {
++      char *dst = (char *)out + (size_t)kept * stride;
++
++      memcpy(dst, entry, stride);
++      memcpy(dst + pid_offset, &pid, sizeof(pid));
++    }
++    kept++;
++  }
++  free(buf);
++  if (kept > 0 && (out == NULL || kept > *count)) {
++    *count = kept;
++    return NVML_ERROR_INSUFFICIENT_SIZE;
++  }
++  *count = kept;
++  return NVML_SUCCESS;
++}
++
++/* nvmlProcessInfo_v2_t, the entry of the _v2 and _v3 process queries. The
++ * subset header's nvmlProcessInfo_t is the v1 layout. */
++typedef struct {
++  unsigned int pid;
++  unsigned long long usedGpuMemory;
++  unsigned int gpuInstanceId;
++  unsigned int computeInstanceId;
++} nvml_process_info_v2_t;
++
++#define FILTER_OWN_PROCESSES(sym, device, count, infos, type)                 \
++  filter_own_processes(query_process_list,                                    \
++                       NVML_FIND_ENTRY(nvml_library_entry, sym), device,      \
++                       count, infos, sizeof(type), offsetof(type, pid))
++
++nvmlReturn_t nvml_compute_processes_unfiltered(nvmlDevice_t device,
++                                               unsigned int *infoCount,
++                                               void *infos) {
++  return NVML_OVERRIDE_CALL_NO_LOG(nvml_library_entry,
++                         nvmlDeviceGetComputeRunningProcesses, device,
++                         infoCount, infos);
++}
++
++/* ctx is the caller's lastSeenTimeStamp. */
++static nvmlReturn_t query_process_utilization(void *ctx, nvmlDevice_t device,
++                                              unsigned int *count, void *buf) {
++  typedef nvmlReturn_t (*sym_t)(nvmlDevice_t, nvmlProcessUtilizationSample_t *,
++                                unsigned int *, unsigned long long);
++  driver_sym_t entry = NVML_FIND_ENTRY(nvml_library_entry,
++                                       nvmlDeviceGetProcessUtilization);
++  if (entry == NULL) {
++    return NVML_ERROR_FUNCTION_NOT_FOUND;
++  }
++  return ((sym_t)entry)(device, buf, count, *(unsigned long long *)ctx);
++}
+ 
++/* ctx is the caller's request, for its version and lastSeenTimeStamp. */
++static nvmlReturn_t query_processes_utilization_info(void *ctx,
++                                                     nvmlDevice_t device,
++                                                     unsigned int *count,
++                                                     void *buf) {
++  typedef nvmlReturn_t (*sym_t)(nvmlDevice_t, nvmlProcessesUtilizationInfo_t *);
++  driver_sym_t entry = NVML_FIND_ENTRY(nvml_library_entry,
++                                       nvmlDeviceGetProcessesUtilizationInfo);
++  nvmlProcessesUtilizationInfo_t info = *(nvmlProcessesUtilizationInfo_t *)ctx;
++  nvmlReturn_t res;
++
++  if (entry == NULL) {
++    return NVML_ERROR_NOT_SUPPORTED;
++  }
++  info.processSamplesCount = *count;
++  info.procUtilArray = buf;
++  res = ((sym_t)entry)(device, &info);
++  *count = info.processSamplesCount;
++  return res;
++}
++
++static void own_utilization(nvmlDevice_t device, unsigned int util[4]);
++static int nvml_device_is_sliced(nvmlDevice_t device);
+ 
+ nvmlReturn_t nvmlShutdown(void) {
+   return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlShutdown);
+@@ -23,28 +189,40 @@ const char *nvmlErrorString(nvmlReturn_t result) {
+ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device,
+                                                   unsigned int *infoCount,
+                                                   nvmlProcessInfo_t *infos) {
+-  return NVML_OVERRIDE_CALL_NO_LOG(nvml_library_entry,
+-                         nvmlDeviceGetComputeRunningProcesses, device,
+-                         infoCount, infos);
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetComputeRunningProcesses, device,
++                              infoCount, infos, nvmlProcessInfo_t);
+ }
+ 
++/* With no sample of its own the caller gets NVML_ERROR_NOT_FOUND, the
++ * driver's answer when no process ran, whether or not others did. */
++#define OWN_SAMPLES_RESULT(res, count)                                         \
++  ((res) == NVML_SUCCESS && *(count) == 0 ? NVML_ERROR_NOT_FOUND : (res))
++
+ nvmlReturn_t nvmlDeviceGetProcessUtilization(
+     nvmlDevice_t device, nvmlProcessUtilizationSample_t *utilization,
+     unsigned int *processSamplesCount, unsigned long long lastSeenTimeStamp) {
+-  return NVML_OVERRIDE_CALL_NO_LOG(nvml_library_entry, nvmlDeviceGetProcessUtilization,
+-                         device, utilization, processSamplesCount,
+-                         lastSeenTimeStamp);
++  nvmlReturn_t res = filter_own_processes(
++      query_process_utilization, &lastSeenTimeStamp, device,
++      processSamplesCount, utilization, sizeof(nvmlProcessUtilizationSample_t),
++      offsetof(nvmlProcessUtilizationSample_t, pid));
++  return OWN_SAMPLES_RESULT(res, processSamplesCount);
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetProcessesUtilizationInfo(
+     nvmlDevice_t device, nvmlProcessesUtilizationInfo_t *processesUtilInfo) {
+-  driver_sym_t entry = NVML_FIND_ENTRY(nvml_library_entry,
+-                                       nvmlDeviceGetProcessesUtilizationInfo);
+-  if (entry == NULL) {
++  if (processesUtilInfo == NULL) {
++    return NVML_ERROR_INVALID_ARGUMENT;
++  }
++  // Only the layout below is known to the filter.
++  if (processesUtilInfo->version != nvmlProcessesUtilizationInfo_v1) {
+     return NVML_ERROR_NOT_SUPPORTED;
+   }
+-  typedef nvmlReturn_t (*sym_t)(nvmlDevice_t, nvmlProcessesUtilizationInfo_t *);
+-  return ((sym_t)entry)(device, processesUtilInfo);
++  nvmlReturn_t res = filter_own_processes(
++      query_processes_utilization_info, processesUtilInfo, device,
++      &processesUtilInfo->processSamplesCount, processesUtilInfo->procUtilArray,
++      sizeof(nvmlProcessUtilizationInfo_v1_t),
++      offsetof(nvmlProcessUtilizationInfo_v1_t, pid));
++  return OWN_SAMPLES_RESULT(res, &processesUtilInfo->processSamplesCount);
+ }
+ 
+ nvmlReturn_t nvmlDeviceClearAccountingPids(nvmlDevice_t device) {
+@@ -88,15 +266,32 @@ nvmlReturn_t nvmlDeviceGetAccountingMode(nvmlDevice_t device,
+                          device, mode);
+ }
+ 
++/* Accounting keeps every process's record, other tenants' included; only
++ * this container's running processes are listed, by container PID. */
+ nvmlReturn_t nvmlDeviceGetAccountingPids(nvmlDevice_t device,
+                                          unsigned int *count,
+                                          unsigned int *pids) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetAccountingPids,
+-                         device, count, pids);
++  return filter_own_processes(query_process_list,
++                              NVML_FIND_ENTRY(nvml_library_entry,
++                                              nvmlDeviceGetAccountingPids),
++                              device, count, pids, sizeof(*pids), 0);
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetAccountingStats(nvmlDevice_t device, unsigned int pid,
+                                           nvmlAccountingStats_t *stats) {
++  shrreg_proc_slot_t *slot = NULL;
++
++  if (pid != 0) {
++    ensure_initialized();
++    slot = find_proc_by_hostpid((int)pid);
++  }
++  if (slot == NULL) {
++    return NVML_ERROR_NOT_FOUND;
++  }
++  // The driver keys the records by host PID when it knows it.
++  if (slot->hostpid != 0) {
++    pid = (unsigned int)slot->hostpid;
++  }
+   return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetAccountingStats,
+                          device, pid, stats);
+ }
+@@ -220,8 +415,16 @@ nvmlReturn_t nvmlDeviceGetCurrPcieLinkWidth(nvmlDevice_t device,
+ nvmlReturn_t nvmlDeviceGetDecoderUtilization(nvmlDevice_t device,
+                                              unsigned int *utilization,
+                                              unsigned int *samplingPeriodUs) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetDecoderUtilization,
+-                         device, utilization, samplingPeriodUs);
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
++                                        nvmlDeviceGetDecoderUtilization,
++                                        device, utilization, samplingPeriodUs);
++  unsigned int util[4];
++
++  if (res == NVML_SUCCESS) {
++    own_utilization(device, util);
++    *utilization = util[3];
++  }
++  return res;
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetDefaultApplicationsClock(nvmlDevice_t device,
+@@ -295,8 +498,16 @@ nvmlReturn_t nvmlDeviceGetEncoderStats(nvmlDevice_t device,
+ nvmlReturn_t nvmlDeviceGetEncoderUtilization(nvmlDevice_t device,
+                                              unsigned int *utilization,
+                                              unsigned int *samplingPeriodUs) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetEncoderUtilization,
+-                         device, utilization, samplingPeriodUs);
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
++                                        nvmlDeviceGetEncoderUtilization,
++                                        device, utilization, samplingPeriodUs);
++  unsigned int util[4];
++
++  if (res == NVML_SUCCESS) {
++    own_utilization(device, util);
++    *utilization = util[2];
++  }
++  return res;
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetEnforcedPowerLimit(nvmlDevice_t device,
+@@ -318,8 +529,24 @@ nvmlReturn_t nvmlDeviceGetFanSpeed_v2(nvmlDevice_t device, unsigned int fan,
+ 
+ nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int valuesCount,
+                                       nvmlFieldValue_t *values) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetFieldValues, device,
+-                         valuesCount, values);
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
++                                        nvmlDeviceGetFieldValues, device,
++                                        valuesCount, values);
++  int i;
++
++  if (res != NVML_SUCCESS || !nvml_device_is_sliced(device)) {
++    return res;
++  }
++  // The power and energy fields, as nvmlDeviceGetPowerUsage below:
++  // TOTAL_ENERGY_CONSUMPTION, POWER_AVERAGE, POWER_INSTANT and ENERGY.
++  for (i = 0; i < valuesCount; i++) {
++    unsigned int id = values[i].fieldId;
++    if (id == 83 || id == 185 || id == 186 || id == 191) {
++      values[i].nvmlReturn = NVML_ERROR_NOT_SUPPORTED;
++      memset(&values[i].value, 0, sizeof(values[i].value));
++    }
++  }
++  return res;
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetGpuOperationMode(nvmlDevice_t device,
+@@ -332,9 +559,8 @@ nvmlReturn_t nvmlDeviceGetGpuOperationMode(nvmlDevice_t device,
+ nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses(nvmlDevice_t device,
+                                                    unsigned int *infoCount,
+                                                    nvmlProcessInfo_t *infos) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry,
+-                         nvmlDeviceGetGraphicsRunningProcesses, device,
+-                         infoCount, infos);
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetGraphicsRunningProcesses, device,
++                              infoCount, infos, nvmlProcessInfo_t);
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetGridLicensableFeatures(
+@@ -411,9 +637,8 @@ nvmlReturn_t nvmlDeviceGetMinorNumber(nvmlDevice_t device,
+ nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses(nvmlDevice_t device,
+                                                      unsigned int *infoCount,
+                                                      void *infos) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry,
+-                         nvmlDeviceGetMPSComputeRunningProcesses, device,
+-                         infoCount, infos);
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetMPSComputeRunningProcesses, device,
++                              infoCount, infos, nvmlProcessInfo_t);
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetMultiGpuBoard(nvmlDevice_t device,
+@@ -538,9 +763,31 @@ nvmlReturn_t nvmlDeviceGetPowerState(nvmlDevice_t device,
+                          pState);
+ }
+ 
++/* Board power and energy are the whole card's and follow the other tenants'
++ * load, so a container limited to a slice of the card does not see them. */
++static int nvml_device_is_sliced(nvmlDevice_t device) {
++  unsigned int index;
++  int cudadev;
++
++  if (NVML_OVERRIDE_CALL_NO_LOG(nvml_library_entry, nvmlDeviceGetIndex, device,
++                                &index) != NVML_SUCCESS) {
++    return 0;
++  }
++  cudadev = nvml_to_cuda_map(index);
++  if (cudadev < 0) {
++    return 0;
++  }
++  return get_current_device_memory_limit(cudadev) != 0;
++}
++
+ nvmlReturn_t nvmlDeviceGetPowerUsage(nvmlDevice_t device, unsigned int *power) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetPowerUsage, device,
+-                         power);
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
++                                        nvmlDeviceGetPowerUsage, device, power);
++  if (res == NVML_SUCCESS && nvml_device_is_sliced(device)) {
++    *power = 0;
++    return NVML_ERROR_NOT_SUPPORTED;
++  }
++  return res;
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetRetiredPages(nvmlDevice_t device,
+@@ -564,6 +811,23 @@ nvmlReturn_t nvmlDeviceGetSamples(nvmlDevice_t device, nvmlSamplingType_t type,
+                                   nvmlValueType_t *sampleValType,
+                                   unsigned int *sampleCount,
+                                   nvmlSample_t *samples) {
++  // Utilization samples are card-wide and have no per-container form; power
++  // samples (total 0, module 7) are hidden like nvmlDeviceGetPowerUsage.
++  switch ((int)type) {
++  case NVML_GPU_UTILIZATION_SAMPLES:
++  case NVML_MEMORY_UTILIZATION_SAMPLES:
++  case NVML_ENC_UTILIZATION_SAMPLES:
++  case NVML_DEC_UTILIZATION_SAMPLES:
++  case 8:  // NVML_JPG_UTILIZATION_SAMPLES
++  case 9:  // NVML_OFA_UTILIZATION_SAMPLES
++    return NVML_ERROR_NOT_SUPPORTED;
++  case NVML_TOTAL_POWER_SAMPLES:
++  case 7:  // NVML_MODULE_POWER_SAMPLES
++    if (nvml_device_is_sliced(device)) {
++      return NVML_ERROR_NOT_SUPPORTED;
++    }
++    break;
++  }
+   return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetSamples, device, type,
+                          lastSeenTimeStamp, sampleValType, sampleCount,
+                          samples);
+@@ -653,14 +917,102 @@ nvmlReturn_t nvmlDeviceGetTotalEccErrors(nvmlDevice_t device,
+ 
+ nvmlReturn_t nvmlDeviceGetTotalEnergyConsumption(nvmlDevice_t device,
+                                                  unsigned long long *energy) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry,
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
+                          nvmlDeviceGetTotalEnergyConsumption, device, energy);
++  if (res == NVML_SUCCESS && nvml_device_is_sliced(device)) {
++    *energy = 0;
++    return NVML_ERROR_NOT_SUPPORTED;
++  }
++  return res;
++}
++
++typedef struct {
++  unsigned int pid;
++  unsigned long long timeStamp;
++  unsigned int util[4];  // SM, memory, encoder, decoder
++} own_sample_t;
++
++/*
++ * The card-wide utilization includes the other tenants. This container's is
++ * the sum over its processes of their latest sample in the last second (the
++ * window the utilization watcher uses), capped at 100, and 0 when none ran.
++ */
++static void own_utilization(nvmlDevice_t device, unsigned int util[4]) {
++  unsigned int n = SHARED_REGION_MAX_PROCESS_NUM, i, j, k;
++  nvmlProcessUtilizationSample_t *samples = calloc(n, sizeof(*samples));
++  nvmlProcessUtilizationInfo_v1_t *infos = calloc(n, sizeof(*infos));
++  own_sample_t *own = calloc(n, sizeof(*own));
++  unsigned long long since;
++  struct timeval now;
++  nvmlReturn_t res;
++
++  memset(util, 0, 4 * sizeof(util[0]));
++  if (samples == NULL || infos == NULL || own == NULL) {
++    n = 0;
++  } else {
++    gettimeofday(&now, NULL);
++    since = (unsigned long long)(now.tv_sec - 1) * 1000000ULL + now.tv_usec;
++    // Both queries below return only this container's samples.
++    res = nvmlDeviceGetProcessUtilization(device, samples, &n, since);
++    if (res == NVML_SUCCESS) {
++      for (i = 0; i < n; i++) {
++        own[i] = (own_sample_t){samples[i].pid, samples[i].timeStamp,
++                                {samples[i].smUtil, samples[i].memUtil,
++                                 samples[i].encUtil, samples[i].decUtil}};
++      }
++    } else if (res == NVML_ERROR_NOT_SUPPORTED) {
++      nvmlProcessesUtilizationInfo_t info = {
++          .version = nvmlProcessesUtilizationInfo_v1,
++          .processSamplesCount = SHARED_REGION_MAX_PROCESS_NUM,
++          .lastSeenTimeStamp = since,
++          .procUtilArray = infos};
++      n = 0;
++      if (nvmlDeviceGetProcessesUtilizationInfo(device, &info) == NVML_SUCCESS) {
++        n = info.processSamplesCount;
++        for (i = 0; i < n; i++) {
++          own[i] = (own_sample_t){infos[i].pid, infos[i].timeStamp,
++                                  {infos[i].smUtil, infos[i].memUtil,
++                                   infos[i].encUtil, infos[i].decUtil}};
++        }
++      }
++    } else {
++      n = 0;
++    }
++  }
++  for (i = 0; i < n; i++) {
++    // A process can have several samples in the window; count its latest.
++    for (j = 0; j < n; j++) {
++      if (j != i && own[j].pid == own[i].pid &&
++          (own[j].timeStamp > own[i].timeStamp ||
++           (own[j].timeStamp == own[i].timeStamp && j < i))) {
++        break;
++      }
++    }
++    for (k = 0; j == n && k < 4; k++) {
++      util[k] += own[i].util[k];
++    }
++  }
++  for (k = 0; k < 4; k++) {
++    util[k] = util[k] > 100 ? 100 : util[k];
++  }
++  free(samples);
++  free(infos);
++  free(own);
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t device,
+                                            nvmlUtilization_t *utilization) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlDeviceGetUtilizationRates,
+-                         device, utilization);
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
++                                        nvmlDeviceGetUtilizationRates, device,
++                                        utilization);
++  unsigned int util[4];
++
++  if (res == NVML_SUCCESS) {
++    own_utilization(device, util);
++    utilization->gpu = util[0];
++    utilization->memory = util[1];
++  }
++  return res;
+ }
+ 
+ nvmlReturn_t nvmlDeviceGetVbiosVersion(nvmlDevice_t device, char *version,
+@@ -876,10 +1228,134 @@ nvmlGetVgpuCompatibility(nvmlVgpuMetadata_t *vgpuMetadata,
+                          vgpuMetadata, pgpuMetadata, compatibilityInfo);
+ }
+ 
++/*
++ * nvidia-smi does not list processes through the public queries but through
++ * entries of a private NVML export table. On driver 580.196.07 that table is
++ * 2160 bytes; entries 213, 214 and 215 list compute, MPS and graphics
++ * processes as (device, count, buffer) with 4128-byte entries that start with
++ * the pid (pid, used memory, GPU and compute instance, command line). On that
++ * driver nvidia-smi gets a copy of the table whose three entries apply the
++ * filter above; with any other driver the table passes through unchanged.
++ * The driver leaves the command line empty for processes outside the
++ * caller's PID namespace, and nvidia-smi's table omits such processes, so it
++ * is filled in from /proc with the container PID.
++ */
++#define SMI_TABLE_DRIVER "libnvidia-ml.so.580.196.07"
++#define SMI_TABLE_SIZE 2160
++#define SMI_PROCESS_ENTRY_SIZE 4128
++#define SMI_PROCESS_NAME_OFFSET 32
++
++static const unsigned char smi_table_id[16] = {
++    0xc4, 0xfe, 0x3e, 0x6c, 0xc9, 0x8f, 0x6c, 0x4e,
++    0xa3, 0x27, 0xee, 0x69, 0x6e, 0x12, 0xf7, 0xc4};
++static const int smi_process_slots[3] = {213, 214, 215};
++static void *smi_process_lists[3];
++static void **smi_table;
++static const void *smi_table_source;
++static pthread_mutex_t smi_table_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static nvmlReturn_t smi_list_processes(int which, nvmlDevice_t device,
++                                       unsigned int *count, void *buf) {
++  nvmlReturn_t res = filter_own_processes(query_process_list,
++                                          smi_process_lists[which], device,
++                                          count, buf, SMI_PROCESS_ENTRY_SIZE, 0);
++  unsigned int i, pid;
++  char path[32];
++  ssize_t n;
++  int fd;
++
++  for (i = 0; res == NVML_SUCCESS && buf != NULL && i < *count; i++) {
++    char *entry = (char *)buf + (size_t)i * SMI_PROCESS_ENTRY_SIZE;
++    char *name = entry + SMI_PROCESS_NAME_OFFSET;
++
++    if (name[0] != '\0') {
++      continue;
++    }
++    memcpy(&pid, entry, sizeof(pid));
++    snprintf(path, sizeof(path), "/proc/%u/cmdline", pid);
++    fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++      continue;
++    }
++    n = read(fd, name, SMI_PROCESS_ENTRY_SIZE - SMI_PROCESS_NAME_OFFSET - 1);
++    close(fd);
++    name[n > 0 ? n : 0] = '\0';
++  }
++  return res;
++}
++
++static nvmlReturn_t smi_list_compute(nvmlDevice_t device, unsigned int *count,
++                                     void *buf) {
++  return smi_list_processes(0, device, count, buf);
++}
++
++static nvmlReturn_t smi_list_mps(nvmlDevice_t device, unsigned int *count,
++                                 void *buf) {
++  return smi_list_processes(1, device, count, buf);
++}
++
++static nvmlReturn_t smi_list_graphics(nvmlDevice_t device, unsigned int *count,
++                                      void *buf) {
++  return smi_list_processes(2, device, count, buf);
++}
++
++static const process_list_fn_t smi_filters[3] = {
++    smi_list_compute, smi_list_mps, smi_list_graphics};
++
++static int smi_table_driver_known(void) {
++  void *entry = NVML_FIND_ENTRY(nvml_library_entry, nvmlInternalGetExportTable);
++  char path[PATH_MAX];
++  const char *name;
++  Dl_info info;
++
++  if (entry == NULL || dladdr(entry, &info) == 0 || info.dli_fname == NULL ||
++      realpath(info.dli_fname, path) == NULL) {
++    return 0;
++  }
++  name = strrchr(path, '/');
++  return strcmp(name != NULL ? name + 1 : path, SMI_TABLE_DRIVER) == 0;
++}
++
++static const void *smi_filtered_table(const void *table) {
++  const void *result = table;
++  int i;
++
++  pthread_mutex_lock(&smi_table_lock);
++  if (smi_table != NULL && smi_table_source == table) {
++    result = smi_table;
++  } else if (*(const uint64_t *)table == SMI_TABLE_SIZE &&
++             smi_table_driver_known()) {
++    // Copies handed out earlier stay valid.
++    void **copy = malloc(SMI_TABLE_SIZE);
++    if (copy != NULL) {
++      memcpy(copy, table, SMI_TABLE_SIZE);
++      for (i = 0; i < 3; i++) {
++        smi_process_lists[i] = copy[smi_process_slots[i]];
++        copy[smi_process_slots[i]] = (void *)smi_filters[i];
++      }
++      smi_table = copy;
++      smi_table_source = table;
++      result = copy;
++    }
++  } else {
++    LOG_WARN("NVML export table of an unverified driver, nvidia-smi process "
++             "lists are not filtered");
++  }
++  pthread_mutex_unlock(&smi_table_lock);
++  return result;
++}
++
+ nvmlReturn_t nvmlInternalGetExportTable(const void **ppExportTable,
+                                         void *pExportTableId) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry, nvmlInternalGetExportTable,
+-                         ppExportTable, pExportTableId);
++  nvmlReturn_t res = NVML_OVERRIDE_CALL(nvml_library_entry,
++                                        nvmlInternalGetExportTable,
++                                        ppExportTable, pExportTableId);
++  if (res == NVML_SUCCESS && ppExportTable != NULL && *ppExportTable != NULL &&
++      pExportTableId != NULL &&
++      memcmp(pExportTableId, smi_table_id, sizeof(smi_table_id)) == 0) {
++    *ppExportTable = smi_filtered_table(*ppExportTable);
++  }
++  return res;
+ }
+ 
+ nvmlReturn_t nvmlSystemGetCudaDriverVersion(int *cudaDriverVersion) {
+@@ -1460,15 +1936,90 @@ nvmlComputeInstanceGetInfo_v2(nvmlComputeInstance_t computeInstance,
+ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v2(nvmlDevice_t device,
+                                                      unsigned int *infoCount,
+                                                      nvmlProcessInfo_t *infos) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry,
+-                         nvmlDeviceGetComputeRunningProcesses_v2, device,
+-                         infoCount, infos);
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetComputeRunningProcesses_v2, device,
++                              infoCount, infos, nvml_process_info_v2_t);
+ }
+ nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v2(
+     nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
+-  return NVML_OVERRIDE_CALL(nvml_library_entry,
+-                         nvmlDeviceGetGraphicsRunningProcesses_v2, device,
+-                         infoCount, infos);
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetGraphicsRunningProcesses_v2, device,
++                              infoCount, infos, nvml_process_info_v2_t);
++}
++
++nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(
++    nvmlDevice_t device, unsigned int *infoCount, void *infos) {
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetComputeRunningProcesses_v3, device,
++                              infoCount, infos, nvml_process_info_v2_t);
++}
++
++nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v3(
++    nvmlDevice_t device, unsigned int *infoCount, void *infos) {
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetGraphicsRunningProcesses_v3, device,
++                              infoCount, infos, nvml_process_info_v2_t);
++}
++
++nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses_v2(
++    nvmlDevice_t device, unsigned int *infoCount, void *infos) {
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetMPSComputeRunningProcesses_v2,
++                              device, infoCount, infos, nvml_process_info_v2_t);
++}
++
++nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses_v3(
++    nvmlDevice_t device, unsigned int *infoCount, void *infos) {
++  return FILTER_OWN_PROCESSES(nvmlDeviceGetMPSComputeRunningProcesses_v3,
++                              device, infoCount, infos, nvml_process_info_v2_t);
++}
++
++/* nvmlProcessDetailList_v1_t and its entries, which the subset header lacks. */
++typedef struct {
++  unsigned int pid;
++  unsigned long long usedGpuMemory;
++  unsigned int gpuInstanceId;
++  unsigned int computeInstanceId;
++  unsigned long long usedGpuCcProtectedMemory;
++} nvml_process_detail_v1_t;
++
++typedef struct {
++  unsigned int version;
++  unsigned int mode;
++  unsigned int numProcArrayEntries;
++  nvml_process_detail_v1_t *procArray;
++} nvml_process_detail_list_v1_t;
++
++#define NVML_PROCESS_DETAIL_LIST_V1 \
++  ((unsigned int)(sizeof(nvml_process_detail_list_v1_t) | (1U << 24U)))
++
++/* ctx is the caller's request, for its version and mode. */
++static nvmlReturn_t query_process_detail_list(void *ctx, nvmlDevice_t device,
++                                              unsigned int *count, void *buf) {
++  typedef nvmlReturn_t (*sym_t)(nvmlDevice_t, nvml_process_detail_list_v1_t *);
++  driver_sym_t entry = NVML_FIND_ENTRY(nvml_library_entry,
++                                       nvmlDeviceGetRunningProcessDetailList);
++  nvml_process_detail_list_v1_t list = *(nvml_process_detail_list_v1_t *)ctx;
++  nvmlReturn_t res;
++
++  if (entry == NULL) {
++    return NVML_ERROR_FUNCTION_NOT_FOUND;
++  }
++  list.numProcArrayEntries = *count;
++  list.procArray = buf;
++  res = ((sym_t)entry)(device, &list);
++  *count = list.numProcArrayEntries;
++  return res;
++}
++
++nvmlReturn_t nvmlDeviceGetRunningProcessDetailList(
++    nvmlDevice_t device, nvml_process_detail_list_v1_t *plist) {
++  if (plist == NULL) {
++    return NVML_ERROR_INVALID_ARGUMENT;
++  }
++  // Only the layout above is known to the filter.
++  if (plist->version != NVML_PROCESS_DETAIL_LIST_V1) {
++    return NVML_ERROR_NOT_SUPPORTED;
++  }
++  return filter_own_processes(query_process_detail_list, plist, device,
++                              &plist->numProcArrayEntries, plist->procArray,
++                              sizeof(nvml_process_detail_v1_t),
++                              offsetof(nvml_process_detail_v1_t, pid));
+ }
+ nvmlReturn_t nvmlDeviceSetTemperatureThreshold(
+     nvmlDevice_t device, nvmlTemperatureThresholds_t thresholdType, int *temp) {
+diff --git a/src/utils.c b/src/utils.c
+index 92d1ed4..fb21091 100755
+--- a/src/utils.c
++++ b/src/utils.c
+@@ -87,7 +87,7 @@ static nvmlReturn_t get_used_gpu_memory_by_pid(pid_t hostpid, int cudadev,
+     if (processes == NULL) {
+         return NVML_ERROR_MEMORY;
+     }
+-    res = nvmlDeviceGetComputeRunningProcesses(device, &count, processes);
++    res = nvml_compute_processes_unfiltered(device, &count, processes);
+     if (res == NVML_SUCCESS) {
+         // Newer drivers report the caller's own-namespace PID instead of the
+         // host PID, so prefer the host PID and fall back to getpid().
+@@ -241,7 +241,7 @@ static nvmlReturn_t list_compute_processes(nvmlDevice_t device, nvmlProcessInfo_
+     nvmlReturn_t res;
+     *count = SHARED_REGION_MAX_PROCESS_NUM;
+     // nvmlProcessInfo_t1 has the layout of nvmlProcessInfo_v1_t
+-    res = nvmlDeviceGetComputeRunningProcesses(device, count, (nvmlProcessInfo_v1_t *)out);
++    res = nvml_compute_processes_unfiltered(device, count, out);
+     if (res != NVML_SUCCESS) {
+         LOG_ERROR("nvmlDeviceGetComputeRunningProcesses failed %d (count %u)", res, *count);
+         *count = 0;

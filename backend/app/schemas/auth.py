@@ -45,6 +45,13 @@ class LoginRequest(BaseModel):
     enc: EncryptedPassword | None = None
 
 
+class PasswordChange(BaseModel):
+    old_password: str | None = Field(default=None, max_length=128)
+    new_password: str | None = Field(default=None, max_length=128)
+    old_enc: EncryptedPassword | None = None
+    new_enc: EncryptedPassword | None = None
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -63,6 +70,7 @@ class UserPublic(ContactFields):
     email: Email
     display_name: str
     is_admin: bool
+    is_handler: bool = False
     notify_by_email: bool = True
     ssh_pubkeys: str | None = None
     created_at: datetime

@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { KIND_LABEL, envLine, specLine, type Machine } from "@/lib/types";
 import { formatDateTime } from "@/lib/format";
 
-const COLS = "grid grid-cols-[1.2fr_1.2fr_1.1fr_0.8fr_0.7fr_0.9fr_0.7fr]";
+const COLS = "grid min-w-[760px] grid-cols-[1.2fr_1.2fr_1.1fr_0.8fr_0.7fr_0.9fr_0.7fr]";
 
 export function MachineTable({ machines }: { machines: Machine[] }) {
   const router = useRouter();
@@ -38,7 +38,7 @@ export function MachineTable({ machines }: { machines: Machine[] }) {
           <span className="px-4 py-3 text-muted">{specLine(machine)}</span>
           <span className="px-4 py-3 text-muted">{envLine(machine)}</span>
           <span className="px-4 py-3 text-muted">{machine.location || "—"}</span>
-          <span className="px-4 py-3 text-muted">{machine.auto_approve ? "自动通过" : "需审批"}</span>
+          <span className="px-4 py-3 text-muted">{machine.bookable === false ? "不开放预约" : machine.auto_approve ? "自动通过" : "需审批"}</span>
           <span className="px-4 py-3 text-muted">
             {machine.next_gap ? formatDateTime(machine.next_gap) : "—"}
           </span>

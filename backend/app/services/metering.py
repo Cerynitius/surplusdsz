@@ -1,5 +1,5 @@
-"""Per-minute metering: sync instance state from each node, charge running time,
-pay the machine owner, stop instances that ran out of credits or sat idle."""
+"""Per-minute sync: instance state from each node, node reachability, scheduled and
+idle auto-stop. (Credits were removed 2026-12: nothing is charged.)"""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
 from app.models import CreditTxn, Instance, Machine, User
-from app.services import node_client, pricing
+from app.services import node_client, notify
 
 log = logging.getLogger("metering")
 INTERVAL_S = 60
+NODE_ALERT_AFTER = timedelta(minutes=5)   # mail the machine owner once a node is down this long
 IDLE_CPU_PCT = 5.0       # whole instance below 5% of one thread
 IDLE_GPU_SM_PCT = 1.0
 
@@ -59,12 +60,33 @@ def apply_node_view(inst: Instance, view: dict) -> None:
         inst.note = view["note"]
 
 
+def _node_down(db: Session, machine: Machine, now: datetime, detail: str) -> None:
+    machine.node_error = detail[:300]
+    if machine.node_down_since is None:
+        machine.node_down_since = now
+    elif not machine.node_alerted and now - _aware(machine.node_down_since) >= NODE_ALERT_AFTER:
+        machine.node_alerted = True
+        notify.node_status_changed(machine, db.get(User, machine.owner_id), down=True)
+
+
+def _node_up(db: Session, machine: Machine, now: datetime) -> None:
+    if machine.node_down_since is None:
+        return
+    if machine.node_alerted:
+        notify.node_status_changed(machine, db.get(User, machine.owner_id), down=False)
+    machine.node_down_since = None
+    machine.node_error = None
+    machine.node_alerted = False
+
+
 def meter_machine(db: Session, machine: Machine, now: datetime) -> None:
     try:
         views = {v["id"]: v for v in node_client.call(machine, "GET", "/v1/instances", timeout=20)}
     except node_client.NodeError as e:
         log.warning("node %s unreachable: %s", machine.name, e.detail)
+        _node_down(db, machine, now, e.detail)
         return
+    _node_up(db, machine, now)
     insts = db.scalars(select(Instance).where(Instance.machine_id == machine.id, Instance.deleted.is_(False))).all()
     for inst in insts:
         v = views.get(str(inst.id))
@@ -74,26 +96,6 @@ def meter_machine(db: Session, machine: Machine, now: datetime) -> None:
             continue
         was_running = inst.status == "running"
         apply_node_view(inst, v)
-        start = _aware(inst.billed_until) or _aware(inst.last_started_at)
-        if was_running and start:
-            # charge up to now if still running, else up to the last sync (stopped in between)
-            end = now
-            secs = max(0.0, (end - start).total_seconds())
-            # bill what the node actually handed out (no-GPU start => no GPU in alloc)
-            basis = ({"cpus": len(inst.alloc["cpus"]), "mem_gb": inst.alloc["mem_gb"],
-                      "gpus": inst.alloc.get("gpus", [])} if inst.alloc else inst.spec)
-            rate = pricing.hourly_rate(machine, basis, inst.gpu_mode)
-            inst.hourly_rate = rate
-            cost = rate * secs / 3600
-            if cost > 0 and inst.user_id != machine.owner_id:
-                user = db.get(User, inst.user_id)
-                owner = db.get(User, machine.owner_id)
-                post_txn(db, user, "charge", -cost, f"{inst.name} @ {machine.name}，{rate:g} 积分/小时",
-                         inst, timedelta(hours=1))
-                post_txn(db, owner, "earn", cost, f"{user.display_name} 使用 {machine.name}", inst,
-                         timedelta(hours=1))
-                inst.total_cost = round((inst.total_cost or 0) + cost, 6)
-            inst.billed_until = now
         if inst.status == "running" and not was_running:
             inst.last_started_at = now
             inst.billed_until = now
@@ -109,10 +111,6 @@ def _check_limits(db: Session, machine: Machine, inst: Instance, view: dict, now
         at = _aware(inst.stop_at).astimezone().strftime("%m-%d %H:%M")
         inst.stop_at = None
         _stop(machine, inst, f"已按定时关机（{at}）")
-        return
-    user = db.get(User, inst.user_id)
-    if inst.user_id != machine.owner_id and (user.credits or 0) <= 0:
-        _stop(machine, inst, "积分用完，已自动关机")
         return
     usage = view.get("usage") or {}
     busy = (usage.get("cpu_pct", {}).get("now", 100) > IDLE_CPU_PCT

@@ -19,11 +19,13 @@ function hex(bytes: string): string {
   return Array.from(bytes, (c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
 }
 
+export type Purpose = "login" | "register" | "pw_old" | "pw_new";
+
 export async function fetchPubKey(): Promise<PubKey> {
   return api<PubKey>("/api/v1/auth/pubkey", { cache: "no-store" });
 }
 
-export function encryptPassword(pub: PubKey, password: string, purpose: "login" | "register"): EncryptedPassword {
+export function encryptPassword(pub: PubKey, password: string, purpose: Purpose): EncryptedPassword {
   const rsa = forge.pki.publicKeyFromPem(pub.pem);
   const aesKey = randomBytes(32);
   const iv = randomBytes(12);
@@ -50,7 +52,7 @@ export function encryptPassword(pub: PubKey, password: string, purpose: "login" 
 /** Fetch the key, encrypt, send; if the server restarted in between (409), do it once more. */
 export async function withEncryptedPassword<T>(
   password: string,
-  purpose: "login" | "register",
+  purpose: Purpose,
   send: (enc: EncryptedPassword) => Promise<T>,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {

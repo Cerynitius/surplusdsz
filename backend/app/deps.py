@@ -1,3 +1,4 @@
+from datetime import timezone
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, status
@@ -19,13 +20,21 @@ def get_current_user(
     if creds is None or creds.scheme.lower() != "bearer":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="需要登录")
     try:
-        user_id = decode_access_token(creds.credentials)
+        user_id, issued = decode_access_token(creds.credentials)
         uid = UUID(user_id)
     except (InvalidTokenError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录已失效")
     user = db.get(User, uid)
     if user is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户不存在")
+    if user.disabled:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="账号已被管理员停用")
+    changed = user.password_changed_at
+    if changed is not None:
+        if changed.tzinfo is None:
+            changed = changed.replace(tzinfo=timezone.utc)
+        if issued < int(changed.timestamp() * 1000):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="密码已修改，请重新登录")
     return user
 
 

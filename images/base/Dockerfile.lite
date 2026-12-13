@@ -10,5 +10,6 @@ COPY surplus-init /usr/local/bin/surplus-init
 RUN chmod +x /usr/local/bin/surplus-init \
  && printf '#!/bin/sh\n[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A\n' > /usr/local/bin/surplus-hostkeys \
  && chmod +x /usr/local/bin/surplus-hostkeys && sed -i '2i /usr/local/bin/surplus-hostkeys' /usr/local/bin/surplus-init
+LABEL surplus.jupyter="0" surplus.title="精简测试镜像：无 Jupyter、无 PyTorch，只有 SSH"
 WORKDIR /root
 CMD ["/usr/local/bin/surplus-init"]

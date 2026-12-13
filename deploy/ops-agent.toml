@@ -1,0 +1,36 @@
+# 运维助手（GLM）配置。每次运行都会重新读取，改完不用重启任何服务。
+# 模型密钥放在 /etc/surplus/ops-agent.key（只写密钥本身，属主 root:surplus，权限 640）。
+
+enabled = true
+dry_run = false              # true：照常判断并写日志，但不做任何改动
+model = "glm-5.3-flash"
+base_url = "https://open.bigmodel.cn/api/coding/paas/v4"
+max_actions_per_run = 12     # 一轮最多做几个改动
+
+[tickets]
+enabled = true
+admin_tickets = true                 # 处理交给管理员的工单
+handler_tickets_after_min = 120      # 交给高级用户的工单，没人接多久后助手接手
+max_replies_per_ticket = 3           # 同一张工单回复几次还没解决就转人工
+
+[bookings]
+enabled = true
+only_admin_machines = true           # 只审批管理员名下机器的预约
+max_hours = 72
+policy = "时段在机器的可预约时段内、和已批准的预约不冲突、时长不超过 max_hours 小时，就批准；否则拒绝，并写明原因和建议的空闲时段。已经开始的预约也可以批准（马上就能用）。"
+
+[anomalies]
+enabled = true
+rootfs_gb = 80              # 实例系统盘写到这么多 GB 就报
+psi_full = 5.0              # 内存压力（PSI full avg10）超过就报
+image_saving_hours = 2      # 镜像保存超过这么久还没好就报
+confirm_runs = 2            # 连续几轮都看到才报（防抖）
+clear_runs = 2              # 连续几轮都消失才算恢复
+
+[idle]
+enabled = true
+stop = true                 # false：只写编排，不关机
+contended_idle_hours = 6    # 机器上剩余显存少于 contended_free_mib 时，空闲这么久的占卡实例会被关机
+contended_free_mib = 8192
+any_idle_hours = 24         # 不管紧不紧张，占卡空闲这么久就关机（0 = 不关）
+plan_hour = 9               # 每天几点后写一次空闲时间编排

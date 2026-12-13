@@ -48,12 +48,12 @@ export default function MyImagesPage() {
       </div>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
       {!imgs ? (
-        <p className="text-muted">加载中</p>
+        <p className="text-sm text-muted">加载中</p>
       ) : imgs.length === 0 ? (
-        <p className="border border-line bg-white p-6 text-sm text-muted">还没有镜像。</p>
+        <p className="text-sm text-muted">还没有镜像</p>
       ) : (
         <div className="overflow-x-auto border border-line bg-white">
-          <table className="w-full text-sm">
+          <table className="w-full min-w-[720px] text-sm">
             <thead className="border-b border-line text-left text-muted">
               <tr>
                 <th className="px-4 py-2 font-normal">名称</th>

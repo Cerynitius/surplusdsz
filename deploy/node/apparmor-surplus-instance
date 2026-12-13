@@ -1,0 +1,86 @@
+# AppArmor profile for surplusdsz instance containers (docker run --security-opt apparmor=surplus-instance).
+# The rules of Docker's built-in docker-default profile (moby profiles/apparmor/template.go), plus:
+# no reading the host's disk list and per-NUMA-node page counts. runc does not allow bind mounts
+# over these /proc files, so they are denied here instead.
+# Installed to /etc/apparmor.d/surplus-instance by deploy-node.sh (apparmor.service loads it at boot).
+#include <tunables/global>
+
+profile surplus-instance flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+  # Host (privileged) processes may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # runc / crun may send signals to container processes (for "docker stop").
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  # Container processes may send signals amongst themselves.
+  signal (send,receive) peer=surplus-instance,
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # surplusdsz: the host's disks and per-node memory pages are none of an instance's business
+  deny @{PROC}/partitions r,
+  deny @{PROC}/zoneinfo r,
+  deny @{PROC}/buddyinfo r,
+  deny @{PROC}/pagetypeinfo r,
+  deny /sys/block/ r,
+  deny /sys/class/block/ r,
+  deny /sys/dev/block/ r,
+  deny /sys/devices/**/block/** r,
+
+  # surplusdsz: the rest of the host's hardware and kernel. /proc/acpi, asound, scsi, /sys/firmware
+  # and powercap are unmasked by surplus-runc (runc's tmpfs masks show in df as half the host's
+  # RAM), so denied here instead
+  deny @{PROC}/acpi/ r,
+  deny @{PROC}/acpi/** rwklx,
+  deny @{PROC}/asound/ r,
+  deny @{PROC}/asound/** rwklx,
+  deny @{PROC}/scsi/ r,
+  deny @{PROC}/scsi/** rwklx,
+  deny /sys/firmware/ r,
+  deny /sys/devices/virtual/powercap/ r,
+  deny /sys/class/powercap/ r,
+  deny @{PROC}/cmdline r,
+  deny @{PROC}/modules r,
+  deny @{PROC}/kallsyms r,
+  deny @{PROC}/iomem r,
+  deny @{PROC}/ioports r,
+  deny @{PROC}/vmallocinfo r,
+  deny @{PROC}/slabinfo r,
+  deny @{PROC}/softirqs r,
+  deny @{PROC}/schedstat r,
+  deny @{PROC}/key-users r,
+  deny /sys/class/hwmon/ r,
+  deny /sys/devices/**/hwmon/** r,
+  deny /sys/class/thermal/ r,
+  deny /sys/devices/virtual/thermal/** r,
+  deny /sys/class/dmi/ r,
+  deny /sys/devices/virtual/dmi/** r,
+  deny /sys/devices/system/memory/ r,
+  deny /sys/devices/system/memory/** r,
+  deny /sys/devices/system/edac/** r,
+
+  # suppress ptrace denials when using 'docker ps' or using 'ps' inside a container
+  ptrace (trace,read,tracedby,readby) peer=surplus-instance,
+}

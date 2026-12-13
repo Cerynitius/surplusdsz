@@ -46,7 +46,8 @@ class NodeSettings(BaseSettings):
     base_image_repos: list[str] = ["surplus/base"]
     default_disk_gb: int = 50
     max_disk_gb: int = 500
-    # Soft limit on the container's writable layer ("system disk").
+    # Limit on the container's writable layer ("system disk"): hard (XFS project quota, see
+    # rootquota.py) once the containerd snapshots live on XFS with prjquota, advisory before that.
     rootfs_soft_limit_gb: int = 50
 
     sample_interval_s: float = 10.0

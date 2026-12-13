@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { btnGhost, btnPrimary, cn } from "@/lib/cn";
-import { STATUS_LABEL, credits, gpuLabel, mib, specLine } from "@/lib/instances";
+import { STATUS_LABEL, gpuLabel, mib, specLine } from "@/lib/instances";
 import type { Instance } from "@/lib/types";
 
 export default function InstancesPage() {
@@ -43,7 +43,7 @@ export default function InstancesPage() {
           创建实例
         </Link>
       </div>
-      <p className="mt-2 text-sm text-muted">开机才计费，关机后只保留系统盘和数据盘，CPU、内存、GPU 全部释放给别人用。</p>
+      <p className="mt-2 text-sm text-muted">关机后只保留系统盘和数据盘，CPU、内存、GPU 全部释放给别人用。不用时请关机。</p>
       {error ? <p className="mt-4 text-sm text-danger">{error}</p> : null}
       {rows === null ? (
         <p className="mt-6 text-sm text-muted">加载中</p>
@@ -87,10 +87,6 @@ export default function InstancesPage() {
                   </Link>
                 ) : (
                 <>
-                <div className="text-right text-sm">
-                  <div>{inst.status === "running" ? `${credits(inst.hourly_rate, 3)} 积分/小时` : "未计费"}</div>
-                  <div className="text-xs text-muted">累计 {credits(inst.total_cost)}</div>
-                </div>
                 <div className="flex gap-2">
                   {inst.status === "running" ? (
                     <button className={btnGhost} disabled={busy !== null} onClick={() => act(inst, "stop")}>
@@ -102,7 +98,7 @@ export default function InstancesPage() {
                         开机
                       </button>
                       {inst.spec.gpu.count > 0 ? (
-                        <button className={btnGhost} disabled={busy !== null} onClick={() => act(inst, "start", { gpu_mode: "none" })} title={`不占 ${gpuLabel(inst.spec.gpu)}，只付 CPU 和内存`}>
+                        <button className={btnGhost} disabled={busy !== null} onClick={() => act(inst, "start", { gpu_mode: "none" })} title={`不占 ${gpuLabel(inst.spec.gpu)}，只用 CPU 和内存`}>
                           无卡开机
                         </button>
                       ) : null}

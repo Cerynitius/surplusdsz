@@ -21,6 +21,8 @@ class Booking(Base):
     end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # why it was approved / rejected (shown to the renter)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     series_id: Mapped[UUID | None] = mapped_column(index=True, nullable=True)
     decided_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -1,0 +1,55 @@
+#!/usr/bin/python3 -I
+"""OCI runtime for surplusdsz instances: runc, with the directory masks that only clutter `df`
+taken out (docker docs runtime "surplus" -> /usr/local/bin/surplus-runc).
+
+runc masks /proc/acpi, /proc/asound, /proc/scsi, /sys/firmware and /sys/devices/virtual/powercap
+with a tmpfs of default size, half the host's RAM: `df -h` inside an instance then lists five
+"tmpfs 124G" lines. Docker offers no way to size or drop them, and runc refuses our own mounts
+inside /proc. Instances run under the AppArmor profile surplus-instance, which denies reading
+those directories, so for them the masks are dropped here. A container without that profile
+keeps every mask. Everything else goes to runc untouched.
+Installed by deploy-node.sh."""
+import json
+import os
+import sys
+
+RUNC = "/usr/bin/runc"
+PROFILE = "surplus-instance"
+UNMASK = {"/proc/acpi", "/proc/asound", "/proc/scsi", "/sys/firmware", "/sys/devices/virtual/powercap"}
+
+
+def bundle(args):
+    for i, a in enumerate(args):
+        if a in ("--bundle", "-b") and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--bundle="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def patch(path):
+    try:
+        with open(path) as f:
+            spec = json.load(f)
+        if (spec.get("process") or {}).get("apparmorProfile") != PROFILE:
+            return
+        lin = spec.get("linux") or {}
+        masked = lin.get("maskedPaths") or []
+        keep = [p for p in masked if p not in UNMASK]
+        if keep == masked:
+            return
+        lin["maskedPaths"] = keep
+        tmp = path + ".surplus-tmp"
+        with open(tmp, "w") as f:
+            json.dump(spec, f)
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass  # leave the spec as docker wrote it
+
+
+args = sys.argv[1:]
+if "create" in args or "run" in args:
+    b = bundle(args)
+    if b:
+        patch(os.path.join(b, "config.json"))
+os.execv(RUNC, [RUNC] + args)

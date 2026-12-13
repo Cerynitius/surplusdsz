@@ -39,13 +39,17 @@ export default function MachineDetailPage() {
 
   return (
     <div className="space-y-6">
+      {machine.node_down_since ? (
+        <section className="border border-danger bg-white p-4 text-sm text-danger">
+          这台机器的节点程序从 {formatDateTime(machine.node_down_since)} 起连不上（{machine.node_error ?? "原因未知"}）：现在开不了、停不了实例，状态也可能是旧的。
+        </section>
+      ) : null}
       {machine.on_demand ? (
         <div className="flex flex-wrap items-center justify-between gap-4 border border-accent bg-white p-5">
           <div className="text-sm">
             <div className="font-medium">这台机器可以按量开实例</div>
             <div className="mt-1 text-muted">
-              不用预约：随开随用，按开机时长扣积分。CPU {machine.price_cpu}/线程·时 · 内存 {machine.price_mem}/GB·时 · GPU{" "}
-              {machine.price_gpu}/卡·时（可切 1/4、1/2 卡）
+              不用预约，随开随用。GPU 可以整卡用，也可以切一部分显存和算力。
             </div>
           </div>
           <Link href={`/instances/new?machine=${machine.id}`} className={btnPrimary}>
@@ -64,8 +68,8 @@ export default function MachineDetailPage() {
                 {machine.owner.display_name}
               </Link>
             ) : null,
-            machine.auto_approve ? "自动通过" : "需审批",
-            machine.next_gap ? `空闲 ${formatDateTime(machine.next_gap)}` : null,
+            machine.bookable === false ? "不开放预约" : machine.auto_approve ? "自动通过" : "需审批",
+            machine.bookable !== false && machine.next_gap ? `空闲 ${formatDateTime(machine.next_gap)}` : null,
           ]
             .filter(Boolean)
             .map((item, index) => (
@@ -99,7 +103,7 @@ export default function MachineDetailPage() {
           <div>
             <dt className="text-muted">系统 / 磁盘</dt>
             <dd>
-              {machine.os_name || "—"} · {machine.disk || "—"}
+              {[machine.os_name, machine.disk].filter(Boolean).join(" · ") || "—"}
             </dd>
           </div>
           <div>
@@ -109,29 +113,31 @@ export default function MachineDetailPage() {
           <div>
             <dt className="text-muted">CUDA</dt>
             <dd>
-              {machine.has_cuda ? "有环境" : "无环境"}
-              {machine.cuda_version ? ` · ${machine.cuda_version}` : ""}
+              {machine.has_cuda ? machine.cuda_version || "已装" : "未装"}
             </dd>
           </div>
           <div>
             <dt className="text-muted">Python / Conda</dt>
             <dd>
-              {machine.has_python ? "Python" : "无 Python"}
+              {machine.has_python ? "有 Python" : "无 Python"}
               {" · "}
-              {machine.has_conda ? "Conda" : "无 Conda"}
+              {machine.has_conda ? "有 Conda" : "无 Conda"}
             </dd>
           </div>
         </dl>
-        {machine.notes ? <p className="mt-4 text-sm">{machine.notes}</p> : null}
+        {machine.notes ? <p className="mt-4 text-sm whitespace-pre-wrap">{machine.notes}</p> : null}
         {machine.how_to_connect ? (
           <pre className="mt-4 overflow-x-auto bg-canvas p-4 text-sm whitespace-pre-wrap">
             {machine.how_to_connect}
           </pre>
         ) : null}
       </div>
+      {machine.bookable === false && !isOwner ? (
+        <p className="border border-line bg-white px-6 py-4 text-sm text-muted">这台机器不开放预约，只在这里列出规格和机主。</p>
+      ) : null}
       <MachineCalendar
         machine={machine}
-        canBook={!isOwner}
+        canBook={!isOwner && machine.bookable !== false}
         currentUserId={user.id}
         onCreated={load}
       />

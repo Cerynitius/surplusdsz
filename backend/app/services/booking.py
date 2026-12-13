@@ -111,13 +111,18 @@ def create_bookings(
         raise BookingError("不能预约本人机器", status_code=422)
     if not machine.is_active:
         raise BookingError("这台机器已下架")
+    if not machine.bookable:
+        raise BookingError("这台机器不开放预约", status_code=409)
 
     slots = expand_occurrences(start_at, end_at, repeat, until)
     windows = list(machine.availability_windows)
     max_ahead = 0
+    now = datetime.now(timezone.utc)
     for slot_start, slot_end in slots:
         if slot_end <= slot_start:
             raise BookingError("结束时间必须晚于开始时间")
+        if slot_end <= now or slot_start < now - timedelta(minutes=10):
+            raise BookingError("不能预约已经过去的时段")
         if not is_within_windows(slot_start, slot_end, windows):
             raise BookingError("不在可预约时段内")
         assert_no_approved_overlap(db, machine.id, slot_start, slot_end)
@@ -165,8 +170,10 @@ def decide_booking(
     booking: Booking,
     actor_id: UUID,
     approve: bool,
+    is_admin: bool = False,
+    note: str | None = None,
 ) -> Booking:
-    if booking.machine.owner_id != actor_id:
+    if booking.machine.owner_id != actor_id and not is_admin:
         raise BookingError("只有这台机器的主人可以审批", status_code=403)
     if booking.status != "pending":
         raise BookingError("仅可审批待处理预约")
@@ -189,15 +196,16 @@ def decide_booking(
         booking.status = "rejected"
     booking.decided_by = actor_id
     booking.decided_at = datetime.now(timezone.utc)
+    booking.decision_note = note
     db.commit()
     db.refresh(booking)
     return booking
 
 
-def cancel_booking(db: Session, booking: Booking, actor_id: UUID) -> Booking:
+def cancel_booking(db: Session, booking: Booking, actor_id: UUID, is_admin: bool = False) -> Booking:
     is_owner = booking.machine.owner_id == actor_id
     is_renter = booking.renter_id == actor_id
-    if not is_owner and not is_renter:
+    if not is_owner and not is_renter and not is_admin:
         raise BookingError("只有预约人或机主可以取消", status_code=403)
     if booking.status not in ("pending", "approved"):
         raise BookingError("这笔预约已经结束，不能再取消")

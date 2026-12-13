@@ -18,7 +18,7 @@ export function sliceSm(g: GpuSpec, cardMib = DEFAULT_CARD_MIB, ctx = 384): numb
   return Math.max(10, Math.min(100, Math.round((100 * (mem + ctx)) / cardMib)));
 }
 
-/** Cards' worth a GPU request takes (what the price is based on). */
+/** Cards' worth a GPU request takes (the larger of its memory and compute share). */
 export function gpuFrac(g: GpuSpec | undefined | null, cardMib = DEFAULT_CARD_MIB, ctx = 384): number {
   if (!g || g.count <= 0) return 0;
   if (g.count > 1) return g.count;
@@ -36,18 +36,25 @@ export function gpuLabel(g: GpuSpec | undefined | null, cardMib = DEFAULT_CARD_M
 }
 
 export function specLine(spec: InstanceSpec, cardMib = DEFAULT_CARD_MIB): string {
-  return `${spec.cpus} 线程 · ${spec.mem_gb} GB 内存 · ${gpuLabel(spec.gpu, cardMib)} · 数据盘 ${spec.disk_gb} GB`;
+  return `${cpuLabel(spec.cpus)} · ${spec.mem_gb} GB 内存 · ${gpuLabel(spec.gpu, cardMib)} · 数据盘 ${spec.disk_gb} GB`;
 }
+
+/** Below one CPU an instance gets a time share (quota) of a shared core. */
+export function cpuLabel(cpus: number | string): string {
+  const c = Number(cpus);
+  return c < 1 ? `${c} 个 CPU（共享核）` : `${c} 线程`;
+}
+
+// CPU 0.25/0.5/0.75 or whole threads; memory in 0.25 GB steps from 0.5 GB (node allocator.check_spec)
+export const CPU_MIN = 0.25;
+export const MEM_MIN = 0.5;
+export const MEM_STEP = 0.25;
 
 export const STATUS_LABEL: Record<Instance["status"], string> = {
   running: "运行中",
   stopped: "已关机",
   error: "异常",
 };
-
-export function credits(v: number | null | undefined, digits = 2): string {
-  return (v ?? 0).toFixed(digits);
-}
 
 export function sshCommands(inst: Instance): string[] {
   if (!inst.ports) return [];

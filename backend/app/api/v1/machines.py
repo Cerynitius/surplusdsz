@@ -148,7 +148,8 @@ def get_machine(
                 status=booking.status,
                 renter_id=booking.renter_id,
                 renter_name=booking.renter.display_name if booking.renter else None,
-                note=booking.note,
+                # a booking's note is between the renter and the owner
+                note=booking.note if user.id in (booking.renter_id, machine.owner_id) or user.is_admin else None,
                 created_at=booking.created_at,
                 queue_ahead=ahead,
             )
@@ -158,8 +159,12 @@ def get_machine(
         for booking in machine.bookings
         if booking.status in APPROVED_STATUSES
     ]
-    can_see_connect = machine.owner_id == user.id or any(
+    # how to connect: the owner, admins, and a renter only while one of their approved slots runs
+    # (from 30 minutes before it starts); an old approval does not keep the door open
+    soon = now + timedelta(minutes=30)
+    can_see_connect = machine.owner_id == user.id or user.is_admin or any(
         booking.renter_id == user.id and booking.status == "approved"
+        and aware(booking.start_at) <= soon and aware(booking.end_at) > now
         for booking in machine.bookings
     )
     public = _to_public(
@@ -184,18 +189,27 @@ def update_machine(
     machine = db.get(Machine, machine_id)
     if machine is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到这台机器")
-    if machine.owner_id != user.id:
+    if machine.owner_id != user.id and not user.is_admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只能改自己的机器")
     data = body.model_dump(exclude_unset=True)
     kind = data.get("kind", machine.kind)
     gpu_model = data.get("gpu_model", machine.gpu_model)
     gpu_count = data.get("gpu_count", machine.gpu_count)
     _validate_kind_fields(kind, gpu_model, gpu_count)
+    if "is_active" in data:
+        if user.is_admin:
+            # an admin taking someone else's machine down locks it down; an admin putting it up unlocks
+            if machine.owner_id != user.id:
+                machine.admin_disabled = not data["is_active"]
+            elif data["is_active"]:
+                machine.admin_disabled = False
+        elif data["is_active"] and machine.admin_disabled:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="这台机器被管理员下架了，要重新上架请联系管理员")
     for key, value in data.items():
         setattr(machine, key, value)
     db.commit()
     db.refresh(machine)
-    machine.owner = user
     return _to_public(machine)
 
 
@@ -221,7 +235,7 @@ def put_availability(
     machine = db.get(Machine, machine_id)
     if machine is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到这台机器")
-    if machine.owner_id != user.id:
+    if machine.owner_id != user.id and not user.is_admin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="只能改自己机器的窗口")
     machine.availability_windows.clear()
     db.flush()

@@ -121,7 +121,7 @@ export function UsageCharts({ iid, hasGpu, running }: { iid: string; hasGpu: boo
           ) : null}
         </div>
       )}
-      <p className="mt-3 text-xs text-muted">CPU 超过上限的部分是核调度气球临时借来的空闲线程，不额外计费。</p>
+      <p className="mt-3 text-xs text-muted">CPU 超过上限的部分是核调度气球临时借来的空闲线程。</p>
     </section>
   );
 }

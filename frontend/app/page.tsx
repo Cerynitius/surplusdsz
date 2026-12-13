@@ -1,110 +1,83 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import Link from "next/link";
-import { MachineTable } from "@/components/machine-card";
+import { useCallback, useEffect, useState } from "react";
+import { HomeCompute } from "@/components/home-compute";
+import { HomeInstances } from "@/components/home-instances";
+import { HomeMachines } from "@/components/home-machines";
+import { HomeAnnouncements, HomeBookings, HomeTodo } from "@/components/home-side";
 import { api } from "@/lib/api";
-import { cn } from "@/lib/cn";
-import { KIND_LABEL, type Announcement, type Machine, type MachineKind } from "@/lib/types";
-
-const FILTERS: Array<{ id: "all" | MachineKind; label: string }> = [
-  { id: "all", label: "全部" },
-  { id: "cpu", label: KIND_LABEL.cpu },
-  { id: "gpu", label: KIND_LABEL.gpu },
-  { id: "mixed", label: KIND_LABEL.mixed },
-];
+import { btnGhost, btnPrimary } from "@/lib/cn";
+import type { Announcement, Booking, Instance, Machine, TodoSummary } from "@/lib/types";
 
 export default function HomePage() {
-  const [kind, setKind] = useState<"all" | MachineKind>("all");
-  const [machines, setMachines] = useState<Machine[]>([]);
-  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [machines, setMachines] = useState<Machine[] | null>(null);
+  const [machinesError, setMachinesError] = useState<string | null>(null);
+  const [instances, setInstances] = useState<Instance[] | null>(null);
+  const [instancesError, setInstancesError] = useState<string | null>(null);
+  const [summary, setSummary] = useState<TodoSummary | null>(null);
+  const [bookings, setBookings] = useState<Booking[] | null>(null);
+  const [announcements, setAnnouncements] = useState<Announcement[] | null>(null);
 
-  useEffect(() => {
-    api<Announcement[]>("/api/v1/announcements?limit=8")
-      .then(setAnnouncements)
-      .catch(() => setAnnouncements([]));
+  const loadLive = useCallback(() => {
+    api<Machine[]>("/api/v1/machines")
+      .then((ms) => {
+        setMachines(ms);
+        setMachinesError(null);
+      })
+      .catch((e: Error) => setMachinesError(e.message));
+    api<Instance[]>("/api/v1/instances")
+      .then((xs) => {
+        setInstances(xs);
+        setInstancesError(null);
+      })
+      .catch((e: Error) => setInstancesError(e.message));
   }, []);
 
   useEffect(() => {
-    const query = kind === "all" ? "" : `?kind=${kind}`;
-    api<Machine[]>(`/api/v1/machines${query}`)
-      .then(setMachines)
-      .catch((err) => setError(err.message));
-  }, [kind]);
+    loadLive();
+    const t = setInterval(loadLive, 30000);
+    return () => clearInterval(t);
+  }, [loadLive]);
+
+  useEffect(() => {
+    api<TodoSummary>("/api/v1/tickets/summary").then(setSummary).catch(() => setSummary(null));
+    api<Booking[]>("/api/v1/bookings?as=renter").then(setBookings).catch(() => setBookings([]));
+    api<Announcement[]>("/api/v1/announcements?limit=4").then(setAnnouncements).catch(() => setAnnouncements([]));
+  }, []);
 
   return (
     <div className="space-y-8">
-      {announcements.length > 0 ? (
-        <div className="border border-line bg-white">
-          <div className="flex items-center justify-between border-b border-line px-4 py-2 text-sm">
-            <span className="text-muted">公告</span>
-            <Link href="/announcements" className="text-accent">
-              全部
-            </Link>
-          </div>
-          <ul>
-            {announcements.slice(0, 3).map((item) => (
-              <li key={item.id} className="border-b border-line last:border-b-0">
-                <Link href={`/announcements/${item.id}`} className="flex items-center gap-3 px-4 py-2.5 text-sm hover:bg-canvas">
-                  {item.pinned ? <span className="text-xs text-accent">置顶</span> : null}
-                  <span className="truncate">{item.title}</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+      <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+        <Link href="/instances/new" className={btnPrimary}>
+          开实例
+        </Link>
+        <a href="#machines" className={btnGhost}>
+          预约机器
+        </a>
+        <Link href="/tickets/new" className={btnGhost}>
+          提交工单
+        </Link>
+        <Link href="/me/machines/new" className={btnGhost}>
+          上架机器
+        </Link>
+      </div>
 
-      <section>
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-base font-medium">公告</h2>
-          <Link href="/announcements" className="text-sm text-accent">
-            全部
-          </Link>
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="min-w-0 space-y-8">
+          <HomeCompute machines={machines} error={machinesError} />
+          <HomeInstances rows={instances} error={instancesError} />
         </div>
-        <div className="border border-line bg-white">
-          {announcements.length === 0 ? (
-            <p className="px-4 py-6 text-sm text-muted">暂无公告</p>
-          ) : (
-            announcements.map((item) => (
-              <Link
-                key={item.id}
-                href={`/announcements/${item.id}`}
-                className="block border-b border-line px-4 py-4 last:border-b-0 hover:bg-canvas"
-              >
-                <div className="flex items-center gap-2">
-                  {item.pinned ? <span className="text-xs text-accent">置顶</span> : null}
-                  <h3 className="font-medium">{item.title}</h3>
-                </div>
-                <p className="mt-2 line-clamp-2 text-sm text-muted whitespace-pre-wrap">{item.body}</p>
-              </Link>
-            ))
-          )}
+        <div className="min-w-0 space-y-8">
+          <HomeTodo summary={summary} />
+          <HomeBookings rows={bookings} />
+          <HomeAnnouncements rows={announcements} />
         </div>
-      </section>
+      </div>
 
-      <section>
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-xl font-semibold">目录</h1>
-          <div className="flex border border-line bg-white text-sm">
-            {FILTERS.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setKind(item.id)}
-                className={cn(
-                  "px-3 py-1.5",
-                  kind === item.id ? "bg-accent text-white" : "text-muted hover:text-ink",
-                )}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        </div>
-        {error ? <p className="text-danger">{error}</p> : <MachineTable machines={machines} />}
-      </section>
+      <div id="machines" className="scroll-mt-20">
+        <HomeMachines machines={machines} error={machines === null ? machinesError : null} />
+      </div>
     </div>
   );
 }

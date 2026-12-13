@@ -24,6 +24,11 @@ class User(Base):
     # account-level SSH public keys, one per line; added to every new instance
     ssh_pubkeys: Mapped[str | None] = mapped_column(Text, nullable=True)
     credits: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
+    # tokens issued before this moment are refused (set when the password changes)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # advanced user: may handle tickets addressed to handlers (admins handle every ticket)
+    is_handler: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

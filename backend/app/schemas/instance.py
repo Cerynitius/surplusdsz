@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.time import ISODateTime
 
@@ -19,9 +19,26 @@ class GpuSpec(BaseModel):
 
 
 class InstanceSpec(BaseModel):
-    cpus: int = Field(ge=1, le=512)
-    mem_gb: int = Field(ge=1, le=4096)
+    # below 1: a CPU quota on a shared core (0.25 / 0.5 / 0.75); memory in 0.25 GB steps from 0.5
+    cpus: float = Field(ge=0.25, le=512)
+    mem_gb: float = Field(ge=0.5, le=4096)
     gpu: GpuSpec = GpuSpec()
+
+    @field_validator("cpus")
+    @classmethod
+    def _cpus_step(cls, v: float) -> int | float:
+        if v < 1 and not (v / 0.25).is_integer():
+            raise ValueError("不到 1 个的 CPU 只能是 0.25、0.5、0.75")
+        if v > 1 and not float(v).is_integer():
+            raise ValueError("1 个以上的 CPU 要是整数")
+        return int(v) if float(v).is_integer() else v
+
+    @field_validator("mem_gb")
+    @classmethod
+    def _mem_step(cls, v: float) -> int | float:
+        if not (v / 0.25).is_integer():
+            raise ValueError("内存按 0.25 GB 递增")
+        return int(v) if float(v).is_integer() else v
     disk_gb: int = Field(50, ge=1, le=10000)
     # a base image on the node (surplus/...) or one of your saved images (surplus-user/...);
     # empty = node default. create checks you may use it.
@@ -51,6 +68,9 @@ class InstancePublic(BaseModel):
     id: UUID
     machine_id: UUID
     machine_name: str | None = None
+    node_down_since: ISODateTime | None = None
+    node_error: str | None = None
+    jupyter: bool | None = None
     user_id: UUID
     name: str
     spec: dict[str, Any]

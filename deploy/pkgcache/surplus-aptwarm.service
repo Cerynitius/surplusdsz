@@ -1,0 +1,10 @@
+[Unit]
+Description=surplus: keep basic tools in the local apt cache (aptwarm.sh)
+After=docker.service apt-cacher-ng.service
+Requires=docker.service apt-cacher-ng.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/surplus/pkgcache/aptwarm.sh /opt/surplus/pkgcache/basic-tools.list
+Nice=10
+IOSchedulingClass=idle

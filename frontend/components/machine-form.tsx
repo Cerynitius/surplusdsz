@@ -1,5 +1,7 @@
 "use client";
 
+import { useAuth } from "@/components/auth-provider";
+
 import { useMemo, useState } from "react";
 import { api, ApiError } from "@/lib/api";
 import { btnGhost, btnPrimary, fieldClass } from "@/lib/cn";
@@ -19,6 +21,7 @@ type FormState = {
   notes: string;
   how_to_connect: string;
   auto_approve: boolean;
+  bookable: boolean;
   is_active: boolean;
   cuda_version: string;
   is_vps: boolean;
@@ -45,6 +48,7 @@ function fromMachine(machine?: Machine, windows?: AvailabilityWindow[]): FormSta
     notes: machine?.notes ?? "",
     how_to_connect: machine?.how_to_connect ?? "",
     auto_approve: machine?.auto_approve ?? false,
+    bookable: machine?.bookable ?? true,
     is_active: machine?.is_active ?? true,
     cuda_version: machine?.cuda_version ?? "",
     is_vps: machine?.is_vps ?? false,
@@ -72,6 +76,8 @@ export function MachineForm({
   initial?: Machine;
   initialWindows?: AvailabilityWindow[];
 }) {
+  const { user } = useAuth();
+  const lockedByAdmin = !!initial?.admin_disabled && !user?.is_admin;
   const [form, setForm] = useState<FormState>(() => fromMachine(initial, initialWindows));
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
@@ -93,6 +99,7 @@ export function MachineForm({
       notes: form.notes.trim() || null,
       how_to_connect: form.how_to_connect.trim() || null,
       auto_approve: form.auto_approve,
+      bookable: form.bookable,
       timezone: "Asia/Shanghai",
       cuda_version: form.cuda_version.trim() || null,
       is_vps: form.is_vps,
@@ -277,6 +284,15 @@ export function MachineForm({
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
+              checked={form.bookable}
+              onChange={(e) => field("bookable", e.target.checked)}
+            />
+            开放预约
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              disabled={!form.bookable}
               checked={form.auto_approve}
               onChange={(e) => field("auto_approve", e.target.checked)}
             />
@@ -287,9 +303,11 @@ export function MachineForm({
               <input
                 type="checkbox"
                 checked={form.is_active}
+                disabled={lockedByAdmin}
                 onChange={(e) => field("is_active", e.target.checked)}
               />
               上架
+              {lockedByAdmin ? <span className="text-muted">（管理员下架了这台机器，要重新上架请提交工单）</span> : null}
             </label>
           ) : null}
         </div>
@@ -307,8 +325,9 @@ export function MachineForm({
           </button>
         </div>
         <div className="mt-4 space-y-2">
+          {form.windows.length === 0 ? <p className="text-sm text-muted">还没有可预约时段</p> : null}
           {form.windows.map((window, index) => (
-            <div key={`${window.weekday}-${index}`} className="grid grid-cols-[1fr_1fr_1fr_1fr_auto] gap-2">
+            <div key={`${window.weekday}-${index}`} className="grid grid-cols-2 gap-2 sm:grid-cols-[1fr_1fr_1fr_1fr_auto]">
               <select
                 className={fieldClass}
                 value={window.repeat}
@@ -362,7 +381,7 @@ export function MachineForm({
               />
               <button
                 type="button"
-                className="px-2 text-sm text-muted"
+                className="col-span-2 justify-self-end px-2 text-sm whitespace-nowrap text-muted hover:text-danger sm:col-span-1"
                 onClick={() => field("windows", form.windows.filter((_, i) => i !== index))}
               >
                 删除

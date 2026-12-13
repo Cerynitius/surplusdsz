@@ -1,0 +1,7 @@
+[Unit]
+Description=surplusdsz: back up the platform and node databases
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/surplus/backup.env
+ExecStart=/opt/surplus/bin/surplus-backup.sh

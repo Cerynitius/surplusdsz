@@ -69,7 +69,26 @@ def test_numa_room_limits_growth():
 
 
 def test_headroom_of_a_step_is_kept_for_bursts():
-    a = m("a", 4, 4, 2.1, 2.1)              # 1.9 GB left: a 2 GB allocation would hit the limit
-    assert plan_mem([a], 200 * GiB, FLOOR, MARGIN, P)[0]["a"] == 6 * GiB
-    b = m("b", 4, 6, 2.1, 2.1)              # 3.9 GB headroom: stable, no further growth or shrink
-    assert plan_mem([b], 200 * GiB, FLOOR, MARGIN, P)[0]["b"] == 6 * GiB
+    # a 4 GB instance's step is a quarter of its guarantee (1 GB)
+    a = m("a", 4, 4, 3.2, 3.2)              # 0.8 GB left: a 1 GB allocation would hit the limit
+    assert plan_mem([a], 200 * GiB, FLOOR, MARGIN, P)[0]["a"] == 5 * GiB
+    b = m("b", 4, 5, 3.2, 3.2)              # 1.8 GB headroom: stable, no further growth or shrink
+    assert plan_mem([b], 200 * GiB, FLOOR, MARGIN, P)[0]["b"] == 5 * GiB
+    c = m("c", 8, 8, 6.1, 6.1)              # from 8 GB on the step stays 2 GB
+    assert plan_mem([c], 200 * GiB, FLOOR, MARGIN, P)[0]["c"] == 10 * GiB
+
+
+def test_small_idle_instance_is_not_hungry():
+    # 12-13: a 2 GiB instance using 100 MiB was 'hungry' (headroom < a 2 GiB step) and got 4 GiB at start
+    a = m("a", 2, 2, 0.1, 0.1)
+    assert plan_mem([a], 200 * GiB, FLOOR, MARGIN, P)[0]["a"] == 2 * GiB
+
+
+def test_small_instance_unused_loan_comes_back():
+    a = m("a", 2, 4, 0.1, 0.1)
+    assert plan_mem([a], 200 * GiB, FLOOR, MARGIN, P)[0]["a"] == 2 * GiB
+
+
+def test_small_instance_near_its_limit_grows_a_quarter():
+    a = m("a", 2, 2, 1.7, 1.7)
+    assert plan_mem([a], 200 * GiB, FLOOR, MARGIN, P)[0]["a"] == int(2.5 * GiB)

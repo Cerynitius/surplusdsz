@@ -1,0 +1,140 @@
+#!/bin/bash
+# surplus-bench: 实例性能压测（CPU / 内存 / 系统盘 / 数据盘 / GPU）
+#   surplus-bench            全部跑一遍（约 2-3 分钟）
+#   surplus-bench cpu mem    只跑指定项：cpu mem disk gpu
+#   SECONDS_PER_TEST=30 surplus-bench cpu    每项跑更久（默认 10 秒）
+# 第一次运行会用 apt 装 sysbench 和 fio（走清华源，不到 2 MB）。
+# 由 surplusdsz 节点只读挂载进每个实例（node/surplus_node/assets/surplus-bench）。
+set -uo pipefail
+
+T=${SECONDS_PER_TEST:-10}
+WHAT=("$@"); [ ${#WHAT[@]} -eq 0 ] && WHAT=(cpu mem disk gpu)
+N=$(nproc)
+RESULTS=()
+note() { RESULTS+=("$(printf '%-22s %s' "$1" "$2")"); printf '  %-22s %s\n' "$1" "$2"; }
+hr() { echo; echo "== $*"; }
+
+need_tools() {
+    command -v sysbench >/dev/null && command -v fio >/dev/null && return
+    echo "第一次运行：安装 sysbench 和 fio ..."
+    if ! { apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sysbench fio >/dev/null 2>&1; }; then
+        echo "安装失败（需要 root 和能访问 apt 源）；改用 dd/openssl 粗测" >&2
+    fi
+}
+
+cpu() {
+    hr "CPU：$N 个线程（$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//')）"
+    if command -v sysbench >/dev/null; then
+        one=$(sysbench cpu --threads=1 --time=$T run 2>/dev/null | awk '/events per second/{print $4}')
+        all=$(sysbench cpu --threads=$N --time=$T run 2>/dev/null | awk '/events per second/{print $4}')
+        note "CPU 单线程" "${one} events/s（sysbench cpu）"
+        note "CPU 全部 $N 线程" "${all} events/s，是单线程的 $(awk -v a="$all" -v o="$one" 'BEGIN{printf "%.1f", (o>0)?a/o:0}') 倍"
+    else
+        r=$(openssl speed -multi $N -seconds $T sha256 2>/dev/null | awk '/^sha256/{print $NF}')
+        note "CPU 全部 $N 线程" "sha256 ${r}（openssl，8KB 块）"
+    fi
+}
+
+mem() {
+    hr "内存：上限 $(free -g | awk '/^Mem/{print $2}') GB"
+    if command -v sysbench >/dev/null; then
+        for op in read write; do
+            r=$(sysbench memory --threads=$N --memory-block-size=1M --memory-total-size=1000T \
+                --memory-oper=$op --time=$T run 2>/dev/null | grep -oE '[0-9.]+ MiB/sec' | head -1)
+            note "内存带宽 $op" "$(awk -v v="${r%% *}" 'BEGIN{printf "%.1f GB/s", v/1024}')（$N 线程）"
+        done
+    else
+        r=$(dd if=/dev/zero of=/dev/null bs=1M count=20000 2>&1 | grep -oE '[0-9.]+ [GM]B/s' | tail -1)
+        note "内存拷贝" "$r（dd 单线程）"
+    fi
+}
+
+disk_one() {  # label dir
+    local label=$1 dir=$2 free_mb size_mb f
+    free_mb=$(df -m --output=avail "$dir" | tail -1)
+    size_mb=$(( free_mb / 4 )); [ $size_mb -gt 2048 ] && size_mb=2048
+    if [ $size_mb -lt 128 ]; then note "$label" "空间不够（剩 ${free_mb} MB），跳过"; return; fi
+    f="$dir/.surplus-bench.tmp"
+    if command -v fio >/dev/null; then
+        local common="--filename=$f --size=${size_mb}M --direct=1 --ioengine=libaio --time_based --runtime=$T --group_reporting --output-format=terse"
+        # terse v3: field 7 read bw KiB/s, 8 read iops; 48 write bw, 49 write iops
+        seqw=$(fio --name=w --rw=write --bs=1M --iodepth=16 $common 2>/dev/null | awk -F';' '{printf "%.0f", $48/1024}')
+        seqr=$(fio --name=r --rw=read --bs=1M --iodepth=16 $common 2>/dev/null | awk -F';' '{printf "%.0f", $7/1024}')
+        rr=$(fio --name=rr --rw=randread --bs=4k --iodepth=32 $common 2>/dev/null | awk -F';' '{printf "%.0f", $8}')
+        rw=$(fio --name=rw --rw=randwrite --bs=4k --iodepth=32 $common 2>/dev/null | awk -F';' '{printf "%.0f", $49}')
+        note "$label 顺序写/读" "${seqw} / ${seqr} MB/s（1M 块）"
+        note "$label 4K 随机读/写" "${rr} / ${rw} IOPS"
+    else
+        w=$(dd if=/dev/zero of="$f" bs=1M count=$size_mb oflag=direct 2>&1 | grep -oE '[0-9.]+ [GM]B/s' | tail -1)
+        r=$(dd if="$f" of=/dev/null bs=1M iflag=direct 2>&1 | grep -oE '[0-9.]+ [GM]B/s' | tail -1)
+        note "$label 顺序写/读" "$w / $r（dd）"
+    fi
+    rm -f "$f"
+}
+
+disk() {
+    hr "磁盘：系统盘 $(df -h --output=size / | tail -1 | tr -d ' ')，数据盘 $(df -h --output=size /root/data 2>/dev/null | tail -1 | tr -d ' ')"
+    disk_one "系统盘 /" /root
+    [ -d /root/data ] && disk_one "数据盘 /root/data" /root/data
+}
+
+gpu() {
+    hr "GPU"
+    if ! command -v nvidia-smi >/dev/null || ! nvidia-smi -L >/dev/null 2>&1; then
+        echo "  这个实例没有 GPU，跳过"; echo $'@@GPU\t没有 GPU，跳过'; return
+    fi
+    nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader | sed 's/^/  /'
+    local py=/opt/venv/bin/python
+    [ -x $py ] || py=python3
+    if ! $py -c "import torch" 2>/dev/null; then
+        echo "  没有 torch，只列出设备；要测算力请用默认镜像（cu126）"; echo $'@@GPU\t没有 torch，未测'; return
+    fi
+    $py - "$T" <<'PY'
+import sys, time, torch
+T = float(sys.argv[1])
+def timed(fn, secs):
+    fn(); torch.cuda.synchronize()
+    n, t0 = 0, time.time()
+    while time.time() - t0 < secs:
+        fn(); n += 1
+    torch.cuda.synchronize()
+    return n, time.time() - t0
+for d in range(torch.cuda.device_count()):
+    torch.cuda.set_device(d)
+    free, total = torch.cuda.mem_get_info()
+    name = torch.cuda.get_device_name(d)
+    out = [f"显存 {total/2**30:.1f} GB（可用 {free/2**30:.1f} GB）"]
+    s = 4096 if free > 1.5 * 2**30 else 2048
+    for dt, label in ((torch.float32, "FP32"), (torch.float16, "FP16")):
+        a = torch.randn(s, s, device="cuda", dtype=dt); b = torch.randn(s, s, device="cuda", dtype=dt)
+        n, el = timed(lambda: a @ b, T / 3)
+        out.append(f"{label} {2 * s**3 * n / el / 1e12:.1f} TFLOPS")
+        del a, b
+    nbytes = min(int(free * 0.3), 1 << 30)
+    x = torch.empty(nbytes // 4, device="cuda"); y = torch.empty_like(x)
+    n, el = timed(lambda: y.copy_(x), T / 3)
+    out.append(f"显存带宽 {2 * nbytes * n / el / 1e9:.0f} GB/s")
+    h = torch.empty(nbytes // 4, pin_memory=True)
+    n, el = timed(lambda: x.copy_(h, non_blocking=True), T / 6)
+    out.append(f"主机→显卡 {nbytes * n / el / 1e9:.1f} GB/s")
+    del x, y, h; torch.cuda.empty_cache()
+    print(f"  GPU {d} {name}: " + "，".join(out))
+    print(f"@@GPU {d}\t" + "，".join(out[1:]))
+PY
+}
+
+echo "surplus-bench：每项 ${T} 秒，$(date '+%F %T')"
+need_tools
+for w in "${WHAT[@]}"; do
+    case $w in
+        cpu|mem|disk) $w ;;
+        gpu)
+            out=$(gpu)
+            grep -v '^@@' <<<"$out"
+            while IFS=$'\t' read -r k v; do RESULTS+=("$(printf '%-22s %s' "${k#@@}" "$v")"); done < <(grep '^@@' <<<"$out")
+            ;;
+        *) echo "不认识的项目：$w（可选 cpu mem disk gpu）" >&2; exit 2 ;;
+    esac
+done
+echo; echo "== 汇总"
+printf '  %s\n' "${RESULTS[@]}"

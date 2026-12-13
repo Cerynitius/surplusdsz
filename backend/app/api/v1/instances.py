@@ -1,21 +1,22 @@
-"""On-demand instances, recommendations, node config and credits."""
+"""On-demand instances, recommendations and node config."""
 
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from urllib.parse import quote
+
+from fastapi import APIRouter, Body, Depends, HTTPException, status
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import ratelimit
 from app.database import get_db
-from app.deps import get_admin_user, get_current_user
-from app.models import CreditTxn, Instance, InstanceShare, Machine, User
+from app.deps import get_current_user
+from app.models import Instance, InstanceShare, Machine, User
 from app.schemas.instance import (
     SharingIn,
     SharingPublic,
-    CreditGrant,
-    CreditSummary,
-    CreditTxnPublic,
     InstanceCreate,
     InstancePublic,
     InstanceSettings,
@@ -31,8 +32,6 @@ from app.services import metering, node_client, pricing, recommend
 
 router = APIRouter(tags=["instances"])
 
-# a new instance must be able to run at least this long on the balance
-MIN_RUNWAY_HOURS = 1.0
 
 
 def _node_error(e: node_client.NodeError) -> HTTPException:
@@ -93,24 +92,16 @@ def _public(inst: Instance, view: dict | None = None, show_password: bool = True
     p = InstancePublic.model_validate(inst)
     hosts = [h.strip() for h in (inst.machine.connect_hosts or "").split(",") if h.strip()]
     upd = {"machine_name": inst.machine.name, "connect_hosts": hosts,
+           "node_down_since": inst.machine.node_down_since, "node_error": inst.machine.node_error,
            "owner_name": inst.user.display_name if inst.user else None, "access": access}
     if view:
         upd["usage"] = view.get("usage")
         upd["data_disk"] = view.get("data_disk")
         upd["balloon"] = view.get("balloon")
+        upd["jupyter"] = view.get("jupyter")
     if not show_password:
         upd["password"] = None
     return p.model_copy(update=upd)
-
-
-def _check_runway(user: User, machine: Machine, spec: dict) -> None:
-    if user.id == machine.owner_id:
-        return
-    rate = pricing.hourly_rate(machine, spec)
-    if (user.credits or 0) < rate * MIN_RUNWAY_HOURS:
-        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED,
-                            f"积分不够：这个配置 {rate:g} 积分/小时，余额 {user.credits or 0:.2f}，"
-                            f"至少要够跑 {MIN_RUNWAY_HOURS:g} 小时")
 
 
 # ---- machine-level ----------------------------------------------------------
@@ -123,10 +114,8 @@ def ondemand_info(machine_id: UUID, db: Session = Depends(get_db), user: User = 
         raise _node_error(e)
     return {
         "node": node,
-        "prices": {"cpu": m.price_cpu, "mem": m.price_mem, "gpu": m.price_gpu},
         "workloads": {k: v["label"] for k, v in recommend.WORKLOADS.items()},
         "is_owner": m.owner_id == user.id,
-        "balance": user.credits or 0,
     }
 
 
@@ -144,8 +133,10 @@ def get_node_config(machine_id: UUID, db: Session = Depends(get_db), user: User 
 def put_node_config(machine_id: UUID, body: NodeConfig, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
     m = _machine(db, machine_id, need_on_demand=False)
-    if m.owner_id != user.id and not user.is_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "只有机主能改")
+    # the platform calls the node address with the node token from inside its own network:
+    # only admins may point it anywhere (a member could otherwise probe internal services)
+    if not user.is_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "节点配置只有管理员能改；要接入按量实例请提交工单")
     m.on_demand = body.on_demand
     url = None
     if body.node_url:
@@ -179,9 +170,6 @@ def recommend_spec(body: RecommendIn, db: Session = Depends(get_db), user: User 
         raise _node_error(e)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
-    rec["price"] = pricing.breakdown(m, rec["spec"], card_mib=recommend.card_mib_of(node))
-    rec["runway_hours"] = (None if user.id == m.owner_id or not rec["price"]["total"]
-                           else round((user.credits or 0) / rec["price"]["total"], 1))
     return rec
 
 
@@ -234,16 +222,11 @@ def get_instance(iid: UUID, db: Session = Depends(get_db), user: User = Depends(
         pass
     suggestions = (recommend.rightsize(inst.spec, (view or {}).get("usage"), node or {})
                    if view and access == "owner" else [])
-    for s in suggestions:
-        new_spec = {**inst.spec, s["field"]: s["to"]}
-        s["rate_after"] = pricing.hourly_rate(inst.machine, new_spec, card_mib=recommend.card_mib_of(node))
     return {
         "instance": _public(inst, view, access=access),
         "events": events,
         "sharing": _sharing(db, inst) if access == "owner" else None,
         "suggestions": suggestions,
-        "price": pricing.breakdown(inst.machine, inst.spec),
-        "price_no_gpu": pricing.breakdown(inst.machine, inst.spec, "none"),
         "card_mib": recommend.card_mib_of(node),
         "gpu_limits": (node or {}).get("gpu_limits"),
         "n_cards": len((node or {}).get("gpus") or []),
@@ -254,7 +237,6 @@ def get_instance(iid: UUID, db: Session = Depends(get_db), user: User = Depends(
 def create_instance(body: InstanceCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     m = _machine(db, body.machine_id)
     spec = body.spec.model_dump(exclude_none=True)
-    _check_runway(user, m, spec)
     image_api.check_image(db, m, user, spec.get("image"))
     # keys given for this instance plus the account's keys
     keys = [k.strip() for k in ((body.ssh_pubkey or "") + "\n" + (user.ssh_pubkeys or "")).splitlines() if k.strip()]
@@ -294,8 +276,6 @@ def create_instance(body: InstanceCreate, db: Session = Depends(get_db), user: U
 def start_instance(iid: UUID, body: InstanceStart = InstanceStart(), db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
     inst = _mine(db, iid, user)
-    _check_runway(user, inst.machine, inst.spec if body.gpu_mode == "normal"
-                  else {**inst.spec, "gpu": {"count": 0, "share": 0}})
     with metering.meter_lock():
         try:
             view = node_client.call(inst.machine, "POST", f"/v1/instances/{iid}/start",
@@ -311,8 +291,14 @@ def start_instance(iid: UUID, body: InstanceStart = InstanceStart(), db: Session
     return _public(inst, view)
 
 
+class StopIn(BaseModel):
+    # shown on the instance page, e.g. why an admin or the ops assistant stopped it
+    note: str | None = Field(default=None, max_length=300)
+
+
 @router.post("/instances/{iid}/stop", response_model=InstancePublic)
-def stop_instance(iid: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def stop_instance(iid: UUID, body: StopIn | None = None, db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user)):
     inst = _mine(db, iid, user)
     with metering.meter_lock():
         # bill up to now before the node forgets the allocation
@@ -323,8 +309,24 @@ def stop_instance(iid: UUID, db: Session = Depends(get_db), user: User = Depends
             raise _node_error(e)
         metering.apply_node_view(inst, view)
         inst.stop_at = None
+        if body and body.note and body.note.strip():
+            inst.note = body.note.strip()
         db.commit()
     return _public(inst, view)
+
+
+@router.post("/instances/{iid}/password")
+def rotate_password(iid: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """New root password and Jupyter token: whoever had the old one (e.g. people the instance
+    was shared with) can no longer log in. Running sessions are not cut, and SSH keys others
+    added stay until removed: the answer counts keys other than the owner's own."""
+    inst = _mine(db, iid, user)
+    try:
+        r = node_client.call(inst.machine, "POST", f"/v1/instances/{iid}/password", timeout=180)
+    except node_client.NodeError as e:
+        raise _node_error(e)
+    return {"jupyter_restarted": bool(r.get("jupyter_restarted")), "running": bool(r.get("running")),
+            "other_ssh_keys": int(r.get("other_ssh_keys") or 0)}
 
 
 @router.put("/instances/{iid}/spec", response_model=InstancePublic)
@@ -375,6 +377,49 @@ def set_stop_at(iid: UUID, body: StopAtIn, db: Session = Depends(get_db), user: 
     return _public(inst)
 
 
+# ---- files on the data disk (/root/data) -------------------------------------
+UPLOAD_CHUNK_MAX = 16 << 20
+
+
+@router.get("/instances/{iid}/files")
+def list_instance_files(iid: UUID, path: str = "", db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user)):
+    """A directory of the instance's data disk (owner only; works while it is off too)."""
+    inst = _mine(db, iid, user)
+    try:
+        return node_client.call(inst.machine, "GET", f"/v1/instances/{iid}/files?path={quote(path, safe='')}",
+                                timeout=30)
+    except node_client.NodeError as e:
+        raise _node_error(e)
+
+
+@router.put("/instances/{iid}/files")
+def upload_instance_file(iid: UUID, path: str, offset: int, total: int, overwrite: bool = False,
+                         chunk: bytes = Body(b"", media_type="application/octet-stream"),
+                         db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """One chunk of an upload into the data disk: chunks go in order, offset = bytes sent so far;
+    the chunk that reaches `total` puts the file in place (see node surplus_node/files.py)."""
+    inst = _mine(db, iid, user)
+    if len(chunk) > UPLOAD_CHUNK_MAX:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "单个分块太大")
+    q = f"path={quote(path, safe='')}&offset={offset}&total={total}&overwrite={'true' if overwrite else 'false'}"
+    try:
+        return node_client.call(inst.machine, "PUT", f"/v1/instances/{iid}/files?{q}", raw=chunk, timeout=120)
+    except node_client.NodeError as e:
+        raise _node_error(e)
+
+
+@router.delete("/instances/{iid}/files/upload", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_instance_upload(iid: UUID, path: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    inst = _mine(db, iid, user)
+    try:
+        node_client.call(inst.machine, "DELETE", f"/v1/instances/{iid}/files/upload?path={quote(path, safe='')}",
+                         timeout=30)
+    except node_client.NodeError as e:
+        raise _node_error(e)
+
+
 @router.get("/instances/{iid}/series")
 def instance_series(iid: UUID, window_s: int = 3600, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
@@ -386,7 +431,7 @@ def instance_series(iid: UUID, window_s: int = 3600, db: Session = Depends(get_d
     except node_client.NodeError as e:
         raise _node_error(e)
     alloc = inst.alloc or {}
-    s["limits"] = {"cpus": len(alloc.get("cpus") or []) or (inst.spec or {}).get("cpus"),
+    s["limits"] = {"cpus": alloc.get("cpu_quota") or len(alloc.get("cpus") or []) or (inst.spec or {}).get("cpus"),
                    "mem_gb": alloc.get("mem_gb") or (inst.spec or {}).get("mem_gb"),
                    "gpu_mem_mib": sum((g.get("mem_limit_mib") or 0) for g in alloc.get("gpus") or []) or None}
     return s
@@ -401,6 +446,9 @@ def set_sharing(iid: UUID, body: SharingIn, db: Session = Depends(get_db), user:
     if body.visibility == "users":
         if not emails:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "指定成员时至少填一个邮箱")
+        # the answer says which emails are registered: rate-limited so it cannot be used to list them
+        ratelimit.check("share_lookup", user=str(user.id))
+        ratelimit.hit("share_lookup", user=str(user.id))
         people = db.scalars(select(User).where(User.email.in_(emails))).all()
         missing = sorted(set(emails) - {u.email for u in people})
         if missing:
@@ -429,28 +477,3 @@ def delete_instance(iid: UUID, db: Session = Depends(get_db), user: User = Depen
         inst.deleted = True
         inst.status = "stopped"
         db.commit()
-
-
-# ---- credits ----------------------------------------------------------------
-@router.get("/credits/me", response_model=CreditSummary)
-def my_credits(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    txns = db.scalars(select(CreditTxn).where(CreditTxn.user_id == user.id)
-                      .order_by(CreditTxn.created_at.desc()).limit(200)).all()
-    running = db.scalars(select(Instance).where(Instance.status == "running", Instance.deleted.is_(False))).all()
-    spend = sum(i.hourly_rate for i in running if i.user_id == user.id and i.machine.owner_id != user.id)
-    earn = sum(i.hourly_rate for i in running if i.machine.owner_id == user.id and i.user_id != user.id)
-    return CreditSummary(balance=user.credits or 0, txns=[CreditTxnPublic.model_validate(t) for t in txns],
-                         spend_rate=round(spend, 4), earn_rate=round(earn, 4), as_of=datetime.now(timezone.utc))
-
-
-@router.post("/credits/grant", response_model=CreditTxnPublic)
-def grant_credits(body: CreditGrant, db: Session = Depends(get_db), admin: User = Depends(get_admin_user)):
-    target = db.scalars(select(User).where(User.email == body.email)).first()
-    if target is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "没有这个邮箱的成员")
-    metering.post_txn(db, target, "grant" if body.amount >= 0 else "adjust", body.amount,
-                      body.detail or f"管理员 {admin.display_name} 发放")
-    db.commit()
-    txn = db.scalars(select(CreditTxn).where(CreditTxn.user_id == target.id)
-                     .order_by(CreditTxn.created_at.desc()).limit(1)).first()
-    return CreditTxnPublic.model_validate(txn)

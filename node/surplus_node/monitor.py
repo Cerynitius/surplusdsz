@@ -14,7 +14,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from surplus_node import docker_ops
+from surplus_node import docker_ops, rootquota
 
 CGROUP_RE = re.compile(r"docker-([0-9a-f]{64})\.scope")
 WINDOW_S = 6 * 3600
@@ -62,8 +62,16 @@ def pid_container(pid: int) -> str | None:
         return None
 
 
+# GPU memory (MiB per card uuid) held by processes that are not in any instance: other people's
+# jobs run on the host directly. The allocator keeps it out of what it hands to instances.
+FOREIGN_GPU_MIB: dict[str, float] = {}
+# card uuid -> utilization.gpu % of the whole card (instances and outside jobs alike), for display
+GPU_UTIL_PCT: dict[str, int] = {}
+
+
 def sample_all() -> dict[str, dict]:
     """instance id -> {cpu_pct, mem_gb, gpu_mem: {uuid: mib}, gpu_sm_pct}"""
+    global FOREIGN_GPU_MIB, GPU_UTIL_PCT
     ids = docker_ops.container_ids()
     by_name = {}
     out: dict[str, dict] = {}
@@ -83,6 +91,7 @@ def sample_all() -> dict[str, dict]:
             "gpu_mem": {}, "gpu_sm_pct": 0.0,
         }
     pid_iid: dict[int, str] = {}
+    foreign: dict[str, float] = {}
     for line in _run(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
                       "--format=csv,noheader,nounits"]).splitlines():
         parts = [x.strip() for x in line.split(",")]
@@ -91,6 +100,8 @@ def sample_all() -> dict[str, dict]:
         pid, uuid, mib = int(parts[0]), parts[1], parts[2]
         cid = pid_container(pid)
         if not cid or cid not in ids:
+            if mib.replace(".", "").isdigit():
+                foreign[uuid] = foreign.get(uuid, 0.0) + float(mib)
             continue
         iid = ids[cid]
         pid_iid[pid] = iid
@@ -109,6 +120,13 @@ def sample_all() -> dict[str, dict]:
                     out[pid_iid[pid]]["gpu_sm_pct"] += float(f[3])
                 except ValueError:
                     pass
+    FOREIGN_GPU_MIB = foreign
+    util: dict[str, int] = {}
+    for line in _run(["nvidia-smi", "--query-gpu=uuid,utilization.gpu", "--format=csv,noheader,nounits"]).splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 2 and parts[1].isdigit():
+            util[parts[0]] = int(parts[1])
+    GPU_UTIL_PCT = util
     return out
 
 
@@ -140,6 +158,7 @@ class Monitor:
     def tick(self) -> None:
         now = time.time()
         data = sample_all()
+        self.manager.alloc.foreign = dict(FOREIGN_GPU_MIB)
         self.manager.reconcile()
         for inst in self.manager.state.list():
             if not inst.running:
@@ -217,4 +236,6 @@ class Monitor:
             "gpu_mem_mib": stat([s.gpu_mem_mib for s in xs]),
             "gpu_sm_pct": stat([s.gpu_sm_pct for s in xs]),
             "rootfs_gb": round(self.rootfs.get(iid, 0.0), 2),
+            # hard system-disk limit when the node enforces one (rootquota), else None
+            "rootfs_limit_gb": self.manager.s.rootfs_soft_limit_gb if rootquota.enforced() else None,
         }

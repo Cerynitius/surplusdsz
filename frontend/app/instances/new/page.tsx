@@ -1,10 +1,10 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
 import { btnGhost, btnPrimary, cn, fieldClass } from "@/lib/cn";
-import { DEFAULT_CARD_MIB, credits, gpuFrac, gpuLabel } from "@/lib/instances";
+import { CPU_MIN, DEFAULT_CARD_MIB, MEM_MIN, MEM_STEP, cpuLabel, gpuLabel, specLine } from "@/lib/instances";
 import { GpuPicker } from "@/components/gpu-picker";
 import type { Instance, InstanceSpec, Machine, MachineImages, OndemandInfo, Recommendation, User } from "@/lib/types";
 
@@ -90,12 +90,7 @@ function NewInstance() {
 
   const gpus = info?.node.gpus ?? [];
   const cardMib = gpus.length ? Math.min(...gpus.map((g) => g.memory_mib)) : DEFAULT_CARD_MIB;
-  const ctx = info?.node.gpu_limits?.ctx_mib ?? 384;
   const cap = info?.node.capacity;
-  const rate = useMemo(() => {
-    if (!info) return 0;
-    return spec.cpus * info.prices.cpu + spec.mem_gb * info.prices.mem + gpuFrac(spec.gpu, cardMib, ctx) * info.prices.gpu;
-  }, [spec, info, cardMib, ctx]);
 
   async function create() {
     if (!machineId) return;
@@ -136,6 +131,7 @@ function NewInstance() {
               {machines.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name} · {m.cpu_model} · {m.gpu_model ?? "无 GPU"}
+                {m.node_down_since ? "（节点连不上，暂时开不了）" : ""}
                 </option>
               ))}
             </select>
@@ -181,7 +177,7 @@ function NewInstance() {
           ) : null}
           {rec ? (
             <div className="mt-4 text-sm">
-              <div className="font-medium">推荐：{rec.spec.cpus} 线程 · {rec.spec.mem_gb} GB · {gpuLabel(rec.spec.gpu, cardMib)} · 数据盘 {rec.spec.disk_gb} GB</div>
+              <div className="font-medium">推荐：{cpuLabel(rec.spec.cpus)} · {rec.spec.mem_gb} GB · {gpuLabel(rec.spec.gpu, cardMib)} · 数据盘 {rec.spec.disk_gb} GB</div>
               <ul className="mt-2 list-disc space-y-1 pl-5 text-muted">
                 {rec.reasons.map((r) => (
                   <li key={r}>{r}</li>
@@ -225,11 +221,12 @@ function NewInstance() {
           <div className="mt-3 grid gap-4 sm:grid-cols-2">
             <label className="text-sm">
               CPU 线程
-              <input className={fieldClass} type="number" min="1" max={cap?.cpus_total} value={spec.cpus} onChange={(e) => setSpec({ ...spec, cpus: Number(e.target.value) })} />
+              <input className={fieldClass} type="number" min={CPU_MIN} step="any" max={cap?.cpus_total} value={spec.cpus} onChange={(e) => setSpec({ ...spec, cpus: Number(e.target.value) < CPU_MIN ? CPU_MIN : Number(e.target.value) })} />
+              <span className="mt-1 block text-xs text-muted">不到 1 个可填 0.25 / 0.5 / 0.75（和其他小实例共享一个物理核）；内存最少 0.5 GB</span>
             </label>
             <label className="text-sm">
               内存 GB
-              <input className={fieldClass} type="number" min="1" max={cap?.mem_total_gb} value={spec.mem_gb} onChange={(e) => setSpec({ ...spec, mem_gb: Number(e.target.value) })} />
+              <input className={fieldClass} type="number" min={MEM_MIN} step={MEM_STEP} max={cap?.mem_total_gb} value={spec.mem_gb} onChange={(e) => setSpec({ ...spec, mem_gb: Number(e.target.value) })} />
             </label>
             <label className="text-sm">
               数据盘 GB（挂在 /root/data，只能扩不能缩）
@@ -260,15 +257,9 @@ function NewInstance() {
       </div>
 
       <aside className="h-fit border border-line bg-white p-5 lg:sticky lg:top-20">
-        <div className="text-sm text-muted">按量价格</div>
-        <div className="mt-1 text-2xl font-semibold">{credits(rate, 3)} <span className="text-sm font-normal text-muted">积分/小时</span></div>
-        {info ? (
-          <div className="mt-3 space-y-1 text-xs text-muted">
-            <div>CPU {info.prices.cpu}/线程·时 · 内存 {info.prices.mem}/GB·时 · GPU {info.prices.gpu}/卡·时</div>
-            <div>{info.is_owner ? "这是你自己的机器，不扣积分" : `余额 ${credits(info.balance)}，够跑约 ${rate > 0 ? (info.balance / rate).toFixed(1) : "∞"} 小时`}</div>
-            <div>只在开机时计费；积分用完会自动关机</div>
-          </div>
-        ) : null}
+        <div className="text-sm text-muted">将要创建</div>
+        <div className="mt-1 font-medium">{specLine(spec, cardMib)}</div>
+        <div className="mt-3 text-xs text-muted">用完请关机或释放，把资源留给别人。</div>
         {error ? <p className="mt-3 text-sm text-danger">{error}</p> : null}
         <button className={cn(btnPrimary, "mt-4 w-full")} disabled={!machineId || creating} onClick={create}>
           {creating ? "创建中…" : "创建并开机"}

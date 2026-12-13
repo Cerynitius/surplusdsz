@@ -50,8 +50,8 @@ def hourly_rate(machine: Machine, spec: dict[str, Any], gpu_mode: str = "normal"
                 card_mib: int = DEFAULT_CARD_MIB) -> float:
     cards = 0.0 if gpu_mode == "none" else gpu_cards(spec, card_mib)
     return round(
-        int(spec["cpus"]) * machine.price_cpu
-        + int(spec["mem_gb"]) * machine.price_mem
+        float(spec["cpus"]) * machine.price_cpu
+        + float(spec["mem_gb"]) * machine.price_mem
         + cards * machine.price_gpu,
         4,
     )
@@ -61,8 +61,8 @@ def breakdown(machine: Machine, spec: dict[str, Any], gpu_mode: str = "normal",
               card_mib: int = DEFAULT_CARD_MIB) -> dict:
     cards = 0.0 if gpu_mode == "none" else gpu_cards(spec, card_mib)
     return {
-        "cpu": round(int(spec["cpus"]) * machine.price_cpu, 4),
-        "mem": round(int(spec["mem_gb"]) * machine.price_mem, 4),
+        "cpu": round(float(spec["cpus"]) * machine.price_cpu, 4),
+        "mem": round(float(spec["mem_gb"]) * machine.price_mem, 4),
         "gpu": round(cards * machine.price_gpu, 4),
         "gpu_cards": cards,
         "total": hourly_rate(machine, spec, gpu_mode, card_mib),

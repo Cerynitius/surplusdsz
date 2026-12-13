@@ -41,6 +41,7 @@ class MachineBase(BaseModel):
     location: str | None = Field(default=None, max_length=120)
     timezone: str = "Asia/Shanghai"
     auto_approve: bool = False
+    bookable: bool = True
     disk: str | None = None
     os_name: str | None = None
     notes: str | None = None
@@ -75,6 +76,7 @@ class MachineUpdate(BaseModel):
     location: str | None = None
     timezone: str | None = None
     auto_approve: bool | None = None
+    bookable: bool | None = None
     is_active: bool | None = None
     disk: str | None = None
     os_name: str | None = None
@@ -114,7 +116,9 @@ class MachinePublic(BaseModel):
     location: str | None
     timezone: str
     auto_approve: bool
+    bookable: bool = True
     is_active: bool
+    admin_disabled: bool = False
     disk: str | None
     os_name: str | None
     notes: str | None
@@ -131,6 +135,8 @@ class MachinePublic(BaseModel):
     price_cpu: float | None = None
     price_mem: float | None = None
     price_gpu: float | None = None
+    node_down_since: ISODateTime | None = None
+    node_error: str | None = None
 
     model_config = {"from_attributes": True}
 

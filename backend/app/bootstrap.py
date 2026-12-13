@@ -91,13 +91,18 @@ USER_PROFILE_COLUMNS = (
     ("notify_by_email", "BOOLEAN NOT NULL DEFAULT 1"),
     ("credits", "FLOAT NOT NULL DEFAULT 0"),
     ("ssh_pubkeys", "TEXT"),
+    ("password_changed_at", "DATETIME"),
+    ("disabled", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("is_handler", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 
 WINDOW_COLUMNS = (("repeat", "VARCHAR(16) NOT NULL DEFAULT 'weekly'"),)
-BOOKING_COLUMNS = (("series_id", "CHAR(36)"),)
+BOOKING_COLUMNS = (("series_id", "CHAR(36)"), ("decision_note", "TEXT"))
 INSTANCE_COLUMNS = (("visibility", "VARCHAR(10) NOT NULL DEFAULT 'private'"), ("stop_at", "DATETIME"))
 
 MACHINE_SPEC_COLUMNS = (
+    ("bookable", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("admin_disabled", "BOOLEAN NOT NULL DEFAULT 0"),
     ("cuda_version", "VARCHAR(40)"),
     ("is_vps", "BOOLEAN NOT NULL DEFAULT 0"),
     ("has_python", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -110,6 +115,9 @@ MACHINE_SPEC_COLUMNS = (
     ("price_cpu", "FLOAT NOT NULL DEFAULT 0.02"),
     ("price_mem", "FLOAT NOT NULL DEFAULT 0.005"),
     ("price_gpu", "FLOAT NOT NULL DEFAULT 1.0"),
+    ("node_down_since", "DATETIME"),
+    ("node_error", "VARCHAR(300)"),
+    ("node_alerted", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 
 BEGINNER_GUIDE = """本站用于预约闲置算力。同一账号既可上架机器，亦可预约他人机器。

@@ -1,9 +1,11 @@
 "use client";
 
+import Link from "next/link";
+import { AdminPage, actCls } from "@/components/admin-tabs";
 import { FormEvent, useEffect, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { api, ApiError } from "@/lib/api";
-import { btnGhost, btnPrimary, fieldClass } from "@/lib/cn";
+import { btnPrimary, fieldClass } from "@/lib/cn";
 import { formatDateTime } from "@/lib/format";
 import type { Announcement } from "@/lib/types";
 
@@ -45,10 +47,17 @@ export default function AdminAnnouncementsPage() {
   }
 
   async function togglePin(item: Announcement) {
-    const updated = await api<Announcement>(`/api/v1/announcements/${item.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ pinned: !item.pinned }),
-    });
+    setError(null);
+    let updated: Announcement;
+    try {
+      updated = await api<Announcement>(`/api/v1/announcements/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinned: !item.pinned }),
+      });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "操作失败");
+      return;
+    }
     setRows((prev) =>
       prev
         .map((row) => (row.id === updated.id ? updated : row))
@@ -56,13 +65,9 @@ export default function AdminAnnouncementsPage() {
     );
   }
 
-  if (!user?.is_admin) {
-    return <p className="text-muted">无权访问</p>;
-  }
-
   return (
-    <div className="space-y-8">
-      <h1 className="text-xl font-semibold">公告</h1>
+    <AdminPage isAdmin={user?.is_admin}>
+      <h1 className="text-xl font-semibold">公告（{rows.length}）</h1>
       <form onSubmit={onSubmit} className="space-y-4 border border-line bg-white p-5">
         <label className="block text-sm">
           标题
@@ -81,22 +86,23 @@ export default function AdminAnnouncementsPage() {
           {pending ? "发布中" : "发布"}
         </button>
       </form>
-      <ul className="border border-line bg-white">
+      {rows.length === 0 ? <p className="text-sm text-muted">还没有公告</p> : null}
+      <ul className="border border-line bg-white empty:hidden">
         {rows.map((row) => (
-          <li key={row.id} className="flex items-start justify-between gap-4 border-b border-line px-4 py-3 last:border-b-0">
-            <div>
+          <li key={row.id} className="flex items-start justify-between gap-4 border-b border-line px-4 py-3 text-sm last:border-b-0">
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                {row.pinned ? <span className="text-xs text-accent">置顶</span> : null}
-                <span className="font-medium">{row.title}</span>
+                {row.pinned ? <span className="shrink-0 text-xs text-accent">置顶</span> : null}
+                <Link href={`/announcements/${row.id}`} className="font-medium hover:text-accent">{row.title}</Link>
               </div>
               <p className="mt-1 text-xs text-muted">{formatDateTime(row.created_at)}</p>
             </div>
-            <button type="button" className={btnGhost} onClick={() => void togglePin(row)}>
+            <button type="button" className={`${actCls} shrink-0`} onClick={() => void togglePin(row)}>
               {row.pinned ? "取消置顶" : "置顶"}
             </button>
           </li>
         ))}
       </ul>
-    </div>
+    </AdminPage>
   );
 }

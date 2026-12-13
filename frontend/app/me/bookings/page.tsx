@@ -14,8 +14,8 @@ export default function MyBookingsPage() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-xl font-semibold">预约</h1>
-      <BookingList rows={rows} onChange={setRows} perspective="renter" />
+      <h1 className="text-xl font-semibold">我的预约</h1>
+      <BookingList rows={rows} onChange={setRows} perspective="renter" empty="还没有预约过机器" />
     </div>
   );
 }

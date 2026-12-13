@@ -10,7 +10,7 @@
 
 ## 已实现：按需 GPU 实例
 
-成员在页面上选卡、开实例，通过 SSH 或 Jupyter 进去，按积分计费。
+成员在页面上选卡、开实例，通过 SSH 或 Jupyter 进去。不收费（积分制度 2026-12 已去掉），用完关机把资源留给别人。
 
 **节点 agent（`node/surplus_node`）**
 - Docker 容器 + HAMi vGPU 切片：显存和 SM 份额都可以自定义大小，按 NUMA 分配 CPU 和 GPU
@@ -18,12 +18,44 @@
 - 监控：每 10 s 采样一次，保留 6 h 曲线
 - 内存守护：设置 OOM 优先级，内存紧张时按顺序回收（孤儿容器 → 空闲最久的 → 最新的忙实例）
 - CPU 气球：空闲线程借给忙的实例，主人一用就收回
+- 小规格：CPU 可以开 0.25 / 0.5 / 0.75 个（1 个以上为整数线程），内存从 0.5 GB 起、按 0.25 GB 递增。不到 1 个 CPU 的实例占用某个物理核的一个线程，用 cpu.max 配额限速（`--cpu-period/--cpu-quota`）；多个小实例挤在同一个核上，配额加起来不超过 1 个 CPU，满了再占一个新的整核。这个核的另一个超线程空着，整核实例不会分到这个核上。小实例不参与 CPU 气球。开机后前 30 秒取消配额、把 cpu.weight 降到 10（同核的邻居忙时它让路），sshd 和 Jupyter 的启动不受配额拖慢：0.25 个 CPU 的 cu126 实例从点开机到 Jupyter 能访问由约 18 s 缩到 3.5 s，之后恢复规格里的配额（节点重启时也会补回）。实测 0.5 + 0.25 + 0.25 三个实例同时跑满，分别拿到 0.50 / 0.25 / 0.25 个 CPU；512 MB 的实例里一个进程申请 800 MB 时，被杀的只有这个进程，sshd 和 Jupyter 不受影响
+
+- 资源视图隔离：`/proc/{cpuinfo,stat,meminfo,uptime,loadavg,diskstats,swaps}` 由 LXCFS（`lxcfs -l`）按容器 cgroup 回答，`/sys/devices/system/cpu` 由节点为每个容器生成（只含 cpuset 里的线程、从 0 编号、拓扑和缓存信息按新编号改写，CPU 气球借还时同步改写）：htop / free / nproc / lscpu 只看到自己的 CPU 和内存（`node/surplus_node/vcpu.py`）
+- NUMA：`/sys/devices/system/node` 也按容器生成，只列实例的 CPU 和内存所在的节点，从 0 编号，`cpulist`/`distance` 跟着改，`meminfo` 用实例的内存上限和用量（CPU 气球每轮刷新）；`/proc/{partitions,zoneinfo,buddyinfo,pagetypeinfo}` 和 sysfs 里的块设备由 AppArmor 配置 `surplus-instance`（`deploy/node/apparmor-surplus-instance`，在 Docker 默认规则上加了这几条）禁止读取，因为 runc 不允许挂载覆盖这些 /proc 文件
+- 宿主机硬件和内核信息：同一份 AppArmor 配置还禁止读取温度传感器（hwmon/thermal）、主板 DMI、`/sys/devices/system/memory`、`/proc/{cmdline,modules,kallsyms,iomem,ioports,vmallocinfo,slabinfo,softirqs,schedstat,key-users}`；实例用 OCI 运行时 `surplus`（`deploy/node/surplus-runc`，包在 runc 外面），去掉 runc 给 `/proc/{acpi,asound,scsi}`、`/sys/firmware`、powercap 挂的 tmpfs（大小是宿主机内存的一半，`df` 里会多出 5 行 124G），这几个目录同样由 AppArmor 禁读；只对使用 surplus-instance 配置的容器生效。实例没有 swap（`--memory-swap` 等于 `--memory`）；`systemctl daemon-reload` 会把 Docker 容器的 swap 上限重置成不限，内存气球每秒检查一次并改回 0
+- 系统盘硬上限：containerd 的 overlayfs 快照目录挪到带项目配额的 XFS（`deploy/node/rootfs-xfs-migrate.sh`，一个稀疏镜像文件，环回挂载）以后，节点在每次开机前给实例的可写层设一个 XFS 项目配额（`rootfs_soft_limit_gb`，默认 50 GB；已超过的给到已用 +5 GB），实例里 `df /` 显示的就是这个大小，写满报 “No space left on device”（`node/surplus_node/rootquota.py`）。迁移前文件系统是 ext4，这一步什么都不做，50 GB 只是页面上的建议（E5-X99 已于 12-13 迁移）。迁移要停 Docker 和 containerd，所有容器在复制期间停止，脚本会把原来在运行的容器重新启动；旧目录改名保留，回滚步骤在脚本结束时打印；`--test DIR` 可以在一份副本上演练
+- 数据盘文件：实例页面上可以浏览 /root/data 并上传文件或整个文件夹（只有实例主人能用，关机状态也能传）。浏览器按 8 MB 分块经平台 API（`/api/v1/instances/{id}/files`）发给节点，节点从数据盘挂载点逐级用 O_NOFOLLOW 打开目录，不跟随实例里放的符号链接，先写隐藏的 `.surplus-upload.<文件名>`，最后一块到齐再改名；网络出错的分块自动重发（`node/surplus_node/files.py`、`frontend/components/instance-files.tsx`）。经公网中转时速度受中转服务器带宽限制（实测约 0.3 MB/s），内网直连实测 48 MB/s
+- GPU：只把分到的卡交给容器；所有 GPU 实例都预加载打过补丁的 HAMi-core（`node/hami/`，补丁 + 构建脚本 + BUILD.md；装在 `/opt/surplus/hami/libvgpu.so`，上一版留作 `.prev`）：nvidia-smi / NVML 只列本实例的进程、利用率只算本实例的，切片卡不显示功耗；切片实例由 HAMi 把显存显示成自己的上限，整卡不设限制；nvidia-smi 进程表格的过滤只核对过驱动 580.196.07，升级驱动后按 BUILD.md 重新核对；宿主机上平台之外的进程占的显存会从可分配量里扣掉，这样的卡也不算整卡空闲
+
+- Jupyter 链接：实例刚开机、Jupyter 还没监听时，nginx 不再给 502，而是返回一个每 3 秒自动刷新的「Jupyter 正在启动」页面（`deploy/surplus-jupyter-proxy.conf`），就绪后直接进入
 
 **平台（`backend/` + `frontend/`）**
-- 实例 API：积分计量、定价、调整规格建议
+- 实例 API：状态同步、定时 / 空闲自动关机、调整规格建议
 - 实例分享：仅自己 / 指定成员 / 全体成员
 - 加密登录（RSA-OAEP + AES-GCM）、定时关机、个人镜像、账号 SSH 公钥、用量曲线
 - 页面：实例列表 / 新建 / 详情（GPU 选择、分享、监控图、定时关机、存镜像）、我的镜像、个人资料里的 SSH 公钥
+- 实例页的「关机」按钮先弹确认框（关机会结束正在跑的程序，文件保留），避免开机后原位置的按钮被连点
+
+**管理员（导航「管理」）**
+- 成员：设 / 撤管理员、停用（立刻登出，运行中的实例关机）、重置密码（随机新密码只显示一次）
+- 实例、机器、预约、镜像：全站列表；管理员可以开关机、释放任何实例，编辑 / 下架任何机器，批准 / 拒绝 / 取消任何预约，删除任何人的镜像
+- 邀请码、公告
+
+**工单和待办（导航「待办」）**
+- 成员提交工单时选交给谁：「高级用户」（管理员在 管理 → 成员 里授权的熟手，管理员也能处理）或「管理员」（只有管理员能看到）
+- 处理人可以认领、回复、标记已解决、驳回（要写原因）、放回待认领；高级用户处理不了可以转给管理员；提交人可以补充、撤销、结束后重新打开
+- 「待办」页把预约审批和工单合在一起：待我处理（我能处理的工单 + 我机器上的待审批预约）、我提交的工单、我处理过的工单；导航角标是两者之和
+
+**运维助手（GLM-5.3-Flash，`backend/app/ops_agent`）**
+- `surplus-ops.timer` 每 5 分钟跑一轮，以「运维助手」管理员账号、只通过平台 API 做事：回复交给管理员的工单（高级用户 2 小时没接的也接；做不了的转人工），按规则审批管理员名下机器的预约，发现异常（节点掉线、内存紧张、实例出错、系统盘写太多、镜像保存失败）给管理员开工单、恢复后自动关单，关掉长时间空闲却占着 GPU 的实例（实例页留言说明，数据保留），每天写一次空闲时间编排
+- 所有动作记在 管理 → 运维助手；配置 `/etc/surplus/ops-agent.toml`（每轮重新读取，`dry_run = true` 只判断不动手），模型密钥 `/etc/surplus/ops-agent.key`（没有这个文件就不运行）
+- 手动跑一轮：`sudo systemctl start surplus-ops.service`（日志 `journalctl -u surplus-ops`）；先演练就在配置里写 `dry_run = true` 再跑
+
+**本地软件包缓存（`deploy/pkgcache`，`sudo sh deploy/pkgcache/install.sh`）**
+- pip：proxpi（:3141），apt：apt-cacher-ng（:3142，只服务 Ubuntu 软件源），都只监听本机和 docker 网桥地址，上游是清华源
+- 实例每次开机时，`surplus-init` 检测到缓存就把 pip 和 apt 默认指过去：一个包任何实例下过一次，以后都从本机磁盘拿；缓存不通时照旧直连清华源
+- 网络隔离规则只对这两个端口放行「实例 → 宿主机」
+- 常用工具存档：`basic-tools.list` 列了约 70 个常用包（git、vim、tmux、htop、编译工具链、fio、sysbench、ffmpeg、OpenCV 运行库等）。`aptwarm.sh` 给每个 `surplus/base:*` 镜像起一个临时容器，像实例一样经过 apt 缓存，把这些包连同依赖只下载不安装一遍，缓存里就一直有一份，第一个装的实例也从本机拿。`surplus-aptwarm.timer` 每周日凌晨重跑，跟上上游更新；手动跑：`sudo systemctl start surplus-aptwarm.service`
 
 **部署（`deploy/`）**
 
@@ -39,6 +71,23 @@ sudo /opt/surplus/api-venv/bin/python deploy/register-node.py --name node1 --hos
 ```
 
 systemd 单元：`surplus-node`（127.0.0.1:7700）、`surplus-api`（127.0.0.1:8000）、`surplus-web`（:3000），见 `deploy/*.service`。实例的基础镜像在 `images/base`。本地开发用 `./start.sh`。
+
+**权限要点**
+- 节点配置（按量实例的节点地址和 token）只有管理员能改；节点 token 为空、为默认值或短于 24 位时节点程序拒绝启动
+- 登录失败限流按「邮箱 + 来源地址」和「来源地址」计；只有带着 nginx 加的 `X-Surplus-Edge` 密钥（安装时生成，`/etc/nginx/surplus-web/edge.conf` 和 `/etc/surplus-api.env` 的 `EDGE_SECRET`）时才相信 X-Forwarded-For
+- 公网入口 https://surp.ht2.club（derp-bj nginx :443，Let's Encrypt 证书由那台机器上的 acme.sh 自动续期；旧地址 :18300 和 http:// 都 301 跳过来；配置副本 `deploy/relay/surplus-x99.conf`）直接转到 X99 的 :3000，也用同一个密钥头并改写 X-Forwarded-For，所以经公网来的每个人按自己的地址限流；X99 上重新生成 edge.conf 后要同步到 derp-bj 的 `/etc/nginx/surplus-x99/edge.conf`
+- 实例 Jupyter 证书：X99 的 nft（`surplus-netiso.nft` 的 `jupyter_ports`，即 30000 起每组三个端口里的第二个）把外面来的 Jupyter 连接转给 nginx :8843。用 surp.ht2.club 访问时给 X99 上 certbot 签的 Let's Encrypt 证书（derp-bj :80 把它自己没有的 ACME 验证请求转给 X99；续期后部署钩子 `surplus-public-cert.sh` 把证书放到 `/etc/nginx/surplus-web/public.*`），用 IP 或 e5-x99 访问时还是自签证书；随后转到实例自己的 Jupyter。两边都不发 HSTS（HSTS 管整个主机名的所有端口，会让自签证书的端口无法点过）
+- 改密码 / 重置密码之前签发的登录全部失效（按毫秒比较）
+- 预约的连接方式只在预约时段内（提前 30 分钟起）给预约人看；预约备注只给预约人、机主和管理员看；不能预约已经过去的时段
+- 实例「换密码」（共享卡片里，收回共享后会提示）：SSH 密码和 Jupyter 令牌一起换，Jupyter 重启；当前密码存在节点的 `instances/<id>/secret/password`，挂到容器 `/run/surplus`，重启后仍是新密码；回答里数出不是机主填的 SSH 公钥
+- 管理员下架别人的机器后，机主不能自己重新上架（`machines.admin_disabled`），只有管理员能恢复
+- 运维助手的预约审批规则（时长、可预约时段、冲突）由代码把关，模型被用户文字误导也批不出去
+
+**运维**
+- 备份：`surplus-backup.timer` 每天 04:10 把平台库和节点状态库做在线备份，做完跑一遍 integrity_check，存到 `/var/backups/surplus/`，每种保留最近 30 份。`/etc/surplus/backup.env` 里写 `BACKUP_GROUP=<用户组>`，这个组的用户就能把备份拉到别的机器上。
+- 忘记密码：`sudo /opt/surplus/api-venv/bin/python /opt/surplus/bin/reset-password.py 邮箱` 生成一个随机新密码，并让这个账号的所有登录失效。成员也可以在「资料」页自己改密码，改完后其他设备上的登录会退出。
+- 节点掉线：计量循环每分钟连一次节点。连不上时，机器页和实例页顶部会显示「节点程序从某时起连不上」；连续 5 分钟连不上会给机主发一封邮件，恢复时再发一封。邮件需要先在 `/etc/surplus-api.env` 里配好 `SMTP_*`。
+- 镜像标签：`surplus.jupyter="1"/"0"` 表示镜像里有没有 JupyterLab。实例页只给有 Jupyter 的镜像显示 Jupyter 链接；`surplus.title` 是新建页镜像列表里显示的名字。
 
 ---
 

@@ -37,6 +37,7 @@ class BookingPublic(BaseModel):
     end_at: ISODateTime
     status: BookingStatus
     note: str | None
+    decision_note: str | None = None
     decided_by: UUID | None
     decided_at: ISODateTime | None
     created_at: ISODateTime
@@ -51,3 +52,7 @@ class BookingCreateResult(BaseModel):
     bookings: list[BookingPublic]
     queued: bool = False
     ahead: int = 0
+
+
+class BookingDecision(BaseModel):
+    note: str | None = Field(default=None, max_length=2000)

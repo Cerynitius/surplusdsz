@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hmac
+import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -19,9 +22,13 @@ from surplus_node.coresched import CoreSched
 from surplus_node.monitor import Monitor
 from surplus_node.state import State
 from surplus_node.topology import read_topology
-from surplus_node import disks
+from surplus_node import disks, docker_ops, files
+from surplus_node import monitor as monitor_mod
 
 settings = get_settings()
+# the platform reaches every node with its token; a default or short one gives the node away
+if settings.token in ("", "change-me") or len(settings.token) < 24:
+    raise SystemExit("SURPLUS_NODE_TOKEN is missing, the default or shorter than 24 characters: refusing to start")
 state = State(settings.state_db)
 topo = read_topology()
 manager = Manager(settings, topo, state)
@@ -40,6 +47,8 @@ coresched = CoreSched(manager, settings)
 async def lifespan(_app: FastAPI):
     manager.remount_all()
     manager.reconcile()
+    # system-disk quotas (a no-op until the snapshots are on XFS); `project -s` walks big layers
+    threading.Thread(target=manager.quota_all, daemon=True, name="rootquota").start()
     monitor.start()
     guard.start()
     balloon.start()
@@ -57,6 +66,11 @@ def auth(authorization: str = Header(default="")) -> None:
         raise HTTPException(401, "bad token")
 
 
+@app.exception_handler(files.FileError)
+async def _file_error(_req: Request, e: files.FileError):
+    return JSONResponse({"detail": e.msg}, status_code=e.status)
+
+
 @app.exception_handler(InstanceError)
 async def _instance_error(_req: Request, e: InstanceError):
     return JSONResponse({"detail": str(e)}, status_code=e.status)
@@ -71,8 +85,8 @@ class GpuIn(BaseModel):
 
 
 class SpecIn(BaseModel):
-    cpus: int = Field(ge=1, le=512)
-    mem_gb: int = Field(ge=1, le=4096)
+    cpus: float = Field(ge=0.25, le=512)     # < 1: CPU quota on a shared core (0.25 steps)
+    mem_gb: float = Field(ge=0.5, le=4096)   # 0.25 GB steps
     gpu: GpuIn = GpuIn()
     disk_gb: int = Field(50, ge=1, le=10000)
     image: str = ""
@@ -104,6 +118,44 @@ def _balloon_view(iid: str) -> dict | None:
     return {**(cpu or {"borrowed_threads": 0, "lent_threads": 0, "busy_threads": 0.0}), **(mem or {})}
 
 
+_jupyter_cache: dict[str, tuple[float, bool | None]] = {}
+
+
+def _has_jupyter(tag: str | None) -> bool | None:
+    """Whether the instance's image ships JupyterLab (surplus.jupyter label), cached 10 min."""
+    import time
+    tag = tag or settings.default_image
+    hit = _jupyter_cache.get(tag)
+    if hit and time.monotonic() - hit[0] < 600:
+        return hit[1]
+    try:
+        val = docker_ops.image_info(tag).get("jupyter")
+    except Exception:
+        val = None
+    _jupyter_cache[tag] = (time.monotonic(), val)
+    return val
+
+
+def _instance_jupyter(inst) -> bool | None:
+    """A running instance: is JupyterLab installed in it (members may install it themselves)?
+    Checked once per start. Stopped: what its image's label says."""
+    if inst.running and inst.container:
+        key = f"ct:{inst.container}:{inst.started_at}"
+        hit = _jupyter_cache.get(key)
+        if hit:
+            return hit[1]
+        try:
+            docker_ops.docker("exec", inst.container, "test", "-x", "/opt/venv/bin/jupyter", timeout=10)
+            val = True
+        except Exception:
+            val = False
+        _jupyter_cache[key] = (0.0, val)
+        _jupyter_cache[f"last:{inst.id}"] = (0.0, val)
+        return val
+    last = _jupyter_cache.get(f"last:{inst.id}")
+    return last[1] if last else _has_jupyter((inst.spec or {}).get("image"))
+
+
 def _view(inst) -> dict:
     used, size = disks.usage_gb(settings.data_root, inst.id)
     return {
@@ -113,6 +165,7 @@ def _view(inst) -> dict:
         "data_disk": {"used_gb": round(used, 2), "size_gb": round(size, 2)},
         "usage": monitor.summary(inst.id),
         "balloon": _balloon_view(inst.id) if inst.running else None,
+        "jupyter": _instance_jupyter(inst),
     }
 
 
@@ -123,11 +176,17 @@ def node():
     for g in topo.gpus:
         used = u["gpu_used"][g.uuid]
         free = manager.alloc.gpu_free(g, used)
+        foreign = int(manager.alloc.foreign.get(g.uuid, 0))
+        # bar on the home page: card memory taken by instances (limits + context) and by jobs
+        # outside the platform; a whole-card instance fills it
+        taken = 1.0 if used["whole"] else (used["mem_mib"] + foreign) / max(1, g.memory_mib)
         gpus.append({
             "index": g.index, "uuid": g.uuid, "name": g.name, "memory_mib": g.memory_mib,
-            "numa_node": g.numa_node, "tenants": used["tenants"], "used_frac": used["frac"],
+            "numa_node": g.numa_node, "tenants": used["tenants"], "used_frac": round(min(1.0, taken), 4),
+            "util_pct": monitor_mod.GPU_UTIL_PCT.get(g.uuid),
             "whole_taken": used["whole"], "free_mem_mib": free["mem_mib"], "free_sm_pct": free["sm_pct"],
             "whole_card_free": free["whole_card"],
+            "external_mib": foreign,
         })
     # presets the UI offers next to free-form sizes
     shares = []
@@ -173,6 +232,11 @@ def start_instance(iid: str, body: StartIn = StartIn()):
     return _view(manager.start(iid, body.gpu_mode))
 
 
+@app.post("/v1/instances/{iid}/password", dependencies=[Depends(auth)])
+def rotate_password(iid: str):
+    return manager.rotate_password(iid)
+
+
 @app.post("/v1/instances/{iid}/stop", dependencies=[Depends(auth)])
 def stop_instance(iid: str):
     return _view(manager.stop(iid))
@@ -186,6 +250,36 @@ def resize_instance(iid: str, body: SpecIn):
 @app.delete("/v1/instances/{iid}", dependencies=[Depends(auth)])
 def delete_instance(iid: str):
     manager.delete(iid)
+    return {"ok": True}
+
+
+def _data_root(iid: str) -> Path:
+    if not state.get(iid):
+        raise HTTPException(404, "实例不存在")
+    return disks.paths(settings.data_root, iid)[1]
+
+
+@app.get("/v1/instances/{iid}/files", dependencies=[Depends(auth)])
+def list_files(iid: str, path: str = ""):
+    return files.listdir(_data_root(iid), path)
+
+
+@app.put("/v1/instances/{iid}/files", dependencies=[Depends(auth)])
+async def upload_chunk(iid: str, request: Request, path: str, offset: int, total: int, overwrite: bool = False):
+    root = _data_root(iid)
+    if int(request.headers.get("content-length") or 0) > files.MAX_CHUNK:
+        raise HTTPException(413, "单个分块太大")
+    buf = bytearray()
+    async for piece in request.stream():
+        buf += piece
+        if len(buf) > files.MAX_CHUNK:
+            raise HTTPException(413, "单个分块太大")
+    return await run_in_threadpool(files.write_chunk, root, path, offset, total, bytes(buf), overwrite)
+
+
+@app.delete("/v1/instances/{iid}/files/upload", dependencies=[Depends(auth)])
+def cancel_upload(iid: str, path: str):
+    files.cancel(_data_root(iid), path)
     return {"ok": True}
 
 

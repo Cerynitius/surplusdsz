@@ -75,9 +75,50 @@ if [ ! -f /etc/nginx/surplus-web/cert.pem ]; then
         -subj "/CN=surplusdsz ${PUBLIC_HOST}" -addext "subjectAltName=IP:${PUBLIC_HOST},DNS:localhost" \
         -keyout /etc/nginx/surplus-web/key.pem -out /etc/nginx/surplus-web/cert.pem 2>/dev/null
 fi
+if [ ! -f /etc/nginx/surplus-web/edge.conf ]; then
+    EDGE=$(python3 -c "import secrets; print(secrets.token_hex(24))")
+    install -d -m 700 /etc/nginx/surplus-web
+    printf 'proxy_set_header X-Surplus-Edge "%s";\n' "$EDGE" > /etc/nginx/surplus-web/edge.conf
+    chmod 600 /etc/nginx/surplus-web/edge.conf
+    grep -q '^EDGE_SECRET=' /etc/surplus-api.env || echo "EDGE_SECRET=$EDGE" >> /etc/surplus-api.env
+fi
 install -m 644 "$BUNDLE/deploy/surplus-web-tls.conf" /etc/nginx/conf.d/surplus-web-tls.conf
+# Jupyter front (:8843): the snippet both servers include, and a stand-in public certificate
+# until certbot has the real one for surp.ht2.club (then the deploy hook replaces it)
+install -m 644 "$BUNDLE/deploy/surplus-jupyter-proxy.conf" /etc/nginx/surplus-web/jupyter-proxy.conf
+if [ ! -f /etc/nginx/surplus-web/public.crt ]; then
+    install -m 644 /etc/nginx/surplus-web/cert.pem /etc/nginx/surplus-web/public.crt
+    install -m 600 /etc/nginx/surplus-web/key.pem /etc/nginx/surplus-web/public.key
+fi
+install -d -m 755 /var/www/surplus-acme
+install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+install -m 755 "$BUNDLE/deploy/surplus-public-cert.sh" /etc/letsencrypt/renewal-hooks/deploy/surplus-public-cert.sh
 if [ -L /etc/nginx/sites-enabled/default ]; then rm /etc/nginx/sites-enabled/default; fi
 nginx -t && systemctl reload nginx
+# Let's Encrypt for surp.ht2.club (http-01 through derp-bj :80, which forwards challenges here);
+# certbot's own timer renews it. A failure leaves the stand-in certificate in place.
+if [ ! -d /etc/letsencrypt/live/surp.ht2.club ]; then
+    if ! need certbot; then apt-get install -y -q certbot || true; fi
+    if need certbot; then
+        certbot certonly -n --agree-tos --register-unsafely-without-email --webroot -w /var/www/surplus-acme \
+            -d surp.ht2.club && sh /etc/letsencrypt/renewal-hooks/deploy/surplus-public-cert.sh \
+            || echo "certbot: no certificate for surp.ht2.club yet (Jupyter keeps the self-signed one)"
+    fi
+fi
+
+# ---- daily DB backup + admin tools (idempotent) ---------------------------------
+install -d /opt/surplus/bin
+install -m 755 "$BUNDLE/deploy/surplus-backup.sh" /opt/surplus/bin/surplus-backup.sh
+install -m 755 "$BUNDLE/deploy/reset-password.py" /opt/surplus/bin/reset-password.py
+install -m 644 "$BUNDLE/deploy/surplus-backup.service" "$BUNDLE/deploy/surplus-backup.timer" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now surplus-backup.timer >/dev/null
+
+# ---- ops assistant (GLM); runs only once /etc/surplus/ops-agent.key exists -------------------
+install -m 644 "$BUNDLE/deploy/surplus-ops.service" "$BUNDLE/deploy/surplus-ops.timer" /etc/systemd/system/
+[ -f /etc/surplus/ops-agent.toml ] || install -m 644 "$BUNDLE/deploy/ops-agent.toml" /etc/surplus/ops-agent.toml
+systemctl daemon-reload
+systemctl enable --now surplus-ops.timer >/dev/null
 
 # ---- services ------------------------------------------------------------------
 install -m 644 "$BUNDLE/deploy/surplus-api.service" "$BUNDLE/deploy/surplus-web.service" /etc/systemd/system/

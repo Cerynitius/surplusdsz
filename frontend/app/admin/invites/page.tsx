@@ -1,5 +1,6 @@
 "use client";
 
+import { AdminPage } from "@/components/admin-tabs";
 import { FormEvent, useEffect, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { api, ApiError } from "@/lib/api";
@@ -19,8 +20,8 @@ export default function InvitesPage() {
   }
 
   useEffect(() => {
-    load();
-  }, []);
+    if (user?.is_admin) load();
+  }, [user]);
 
   async function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -40,16 +41,14 @@ export default function InvitesPage() {
     }
   }
 
-  if (!user?.is_admin) {
-    return <p className="text-muted">无权访问</p>;
-  }
+  const unused = rows.filter((r) => !r.used_by).length;
 
   return (
-    <div className="space-y-8">
-      <h1 className="text-xl font-semibold">邀请码</h1>
+    <AdminPage isAdmin={user?.is_admin}>
+      <h1 className="text-xl font-semibold">邀请码（{rows.length}，未使用 {unused}）</h1>
       <form onSubmit={onSubmit} className="flex flex-wrap items-end gap-3">
         <label className="text-sm">
-          自定义
+          邀请码（留空随机生成）
           <input className={`${fieldClass} w-56`} value={code} onChange={(e) => setCode(e.target.value)} />
         </label>
         <button disabled={pending} className={btnPrimary}>
@@ -57,7 +56,8 @@ export default function InvitesPage() {
         </button>
       </form>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
-      <ul className="border border-line bg-white">
+      {rows.length === 0 ? <p className="text-sm text-muted">还没有邀请码</p> : null}
+      <ul className="border border-line bg-white empty:hidden">
         {rows.map((row) => (
           <li
             key={row.id}
@@ -70,6 +70,6 @@ export default function InvitesPage() {
           </li>
         ))}
       </ul>
-    </div>
+    </AdminPage>
   );
 }

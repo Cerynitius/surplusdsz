@@ -5,6 +5,45 @@
 # saved user images get fixes too.
 set -u
 
+# the current password: the node keeps it in /run/surplus/password (it changes when the
+# owner rotates it); the environment holds the one the container was made with
+[ -s /run/surplus/password ] && SURPLUS_PASSWORD="$(cat /run/surplus/password)"
+
+# Jupyter over TLS: its token is the root password, and the port is reachable on the
+# LAN. Self-signed certificate made once per instance.
+start_jupyter() {
+    local JTLS=()
+    if command -v openssl >/dev/null 2>&1; then
+        mkdir -p /etc/surplus-jupyter && chmod 700 /etc/surplus-jupyter
+        if [ ! -s /etc/surplus-jupyter/cert.pem ]; then
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+                -subj "/CN=$(hostname)" -keyout /etc/surplus-jupyter/key.pem -out /etc/surplus-jupyter/cert.pem \
+                >/dev/null 2>&1
+        fi
+        [ -s /etc/surplus-jupyter/cert.pem ] && JTLS=(--ServerApp.certfile=/etc/surplus-jupyter/cert.pem
+                                                      --ServerApp.keyfile=/etc/surplus-jupyter/key.pem)
+    fi
+    [ -x /opt/venv/bin/jupyter ] || return 0
+    (cd /root && SURPLUS_PASSWORD= nohup /opt/venv/bin/jupyter lab --allow-root --no-browser --ip=0.0.0.0 --port=8888 \
+        "${JTLS[@]}" \
+        --ServerApp.root_dir=/root --IdentityProvider.token="$1" \
+        --ServerApp.terminado_settings='{"shell_command":["/bin/bash","-l"]}' \
+        > /var/log/jupyter.log 2>&1 &)
+}
+
+# `surplus-init --new-password`: the node rotates the password of a running instance; the new
+# one comes on stdin. Root's password and the Jupyter token change (Jupyter restarts).
+if [ "${1:-}" = "--new-password" ]; then
+    IFS= read -r NEW || true
+    [ -n "$NEW" ] || exit 2
+    echo "root:${NEW}" | chpasswd
+    pkill -TERM -f '[j]upyter-lab' ; pkill -TERM -f '[j]upyter lab'
+    for _ in $(seq 1 20); do pgrep -f '[j]upyter-lab|[j]upyter lab' >/dev/null || break; sleep 0.5; done
+    pkill -KILL -f '[j]upyter-lab' ; pkill -KILL -f '[j]upyter lab'
+    start_jupyter "$NEW"
+    exit 0
+fi
+
 # per-instance SSH host keys (images ship without any)
 [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1
 
@@ -42,6 +81,22 @@ TZ=Asia/Shanghai
 LANG=C.UTF-8
 EOF
 
+# ---- package caches on the node (deploy/pkgcache): pip :3141 and apt :3142 at the docker
+# gateway, upstream = Tsinghua mirror. A package fetched once by any instance is served from
+# the node's disk afterwards. Used only when reachable at start; otherwise the mirror direct.
+# Env vars beat pip config files (also the image's site config), `pip -i URL` still overrides.
+GW="$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')"
+if [ -n "$GW" ] && timeout 2 bash -c "</dev/tcp/$GW/3141" 2>/dev/null; then
+    export PIP_INDEX_URL="http://$GW:3141/index/" PIP_TRUSTED_HOST="$GW"
+    printf 'export PIP_INDEX_URL=%s\nexport PIP_TRUSTED_HOST=%s\n' "$PIP_INDEX_URL" "$GW" >> /etc/profile.d/surplus.sh
+    printf 'PIP_INDEX_URL=%s\nPIP_TRUSTED_HOST=%s\n' "$PIP_INDEX_URL" "$GW" >> /etc/environment
+fi
+if [ -n "$GW" ] && [ -d /etc/apt/apt.conf.d ] && timeout 2 bash -c "</dev/tcp/$GW/3142" 2>/dev/null; then
+    echo "Acquire::http::Proxy \"http://$GW:3142\";" > /etc/apt/apt.conf.d/00surplus-cache
+else
+    rm -f /etc/apt/apt.conf.d/00surplus-cache
+fi
+
 # ---- vGPU env for SSH sessions: same limits as the container, so HAMi-core sees
 # consistent values (and stays quiet) in every login shell
 HAMI_ENV="$(env | grep -E '^(CUDA_DEVICE_MEMORY_LIMIT_[0-9]+|CUDA_DEVICE_SM_LIMIT_[0-9]*|CUDA_DEVICE_MEMORY_SHARED_CACHE|GPU_CORE_UTILIZATION_POLICY|LIBCUDA_LOG_LEVEL)=' || true)"
@@ -62,25 +117,8 @@ fi
 mkdir -p /run/sshd /root/data
 /usr/sbin/sshd -E /var/log/sshd.log
 
-# Jupyter over TLS: its token is the root password, and the port is reachable on the
-# LAN. Self-signed certificate made once per instance.
-JTLS=()
-if command -v openssl >/dev/null 2>&1; then
-    mkdir -p /etc/surplus-jupyter && chmod 700 /etc/surplus-jupyter
-    if [ ! -s /etc/surplus-jupyter/cert.pem ]; then
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
-            -subj "/CN=$(hostname)" -keyout /etc/surplus-jupyter/key.pem -out /etc/surplus-jupyter/cert.pem \
-            >/dev/null 2>&1
-    fi
-    [ -s /etc/surplus-jupyter/cert.pem ] && JTLS=(--ServerApp.certfile=/etc/surplus-jupyter/cert.pem
-                                                  --ServerApp.keyfile=/etc/surplus-jupyter/key.pem)
-fi
-
+start_jupyter "${SURPLUS_PASSWORD:-}"
 cd /root
-[ -x /opt/venv/bin/jupyter ] && nohup /opt/venv/bin/jupyter lab --allow-root --no-browser --ip=0.0.0.0 --port=8888 \
-    "${JTLS[@]}" \
-    --ServerApp.root_dir=/root --IdentityProvider.token="${SURPLUS_PASSWORD:-}" \
-    --ServerApp.terminado_settings='{"shell_command":["/bin/bash","-l"]}' \
-    > /var/log/jupyter.log 2>&1 &
 
-exec sleep infinity
+# keep running; a `pkill sleep` inside the instance must not end it (this is PID 1's child)
+while :; do sleep infinity & wait $!; done

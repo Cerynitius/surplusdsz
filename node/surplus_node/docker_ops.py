@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import threading
 from pathlib import Path
 
 from surplus_node.allocator import Allocation
+from surplus_node import vcpu
 
 LABEL = "surplus.instance"
 
@@ -15,8 +18,8 @@ class DockerError(Exception):
     pass
 
 
-def docker(*args: str, timeout: float = 600) -> str:
-    p = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+def docker(*args: str, timeout: float = 600, stdin: str | None = None) -> str:
+    p = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, input=stdin)
     if p.returncode != 0:
         raise DockerError((p.stderr or p.stdout).strip()[-800:])
     return p.stdout
@@ -28,21 +31,33 @@ def container_name(iid: str) -> str:
 
 # Bump when the security options baked into containers change: a stopped instance whose
 # container was made with older options is recreated (system disk kept) on its next start.
-SECURITY_VERSION = "sec3"
+# sec4: LXCFS /proc + own /sys/devices/system/cpu (an instance sees only its CPUs and memory)
+# sec5: own /sys/devices/system/node; AppArmor surplus-instance (no host disks / per-node pages)
+# sec6: HAMi preload also on whole cards (NVML shows only the instance's own processes)
+# sec7: runtime surplus-runc (no tmpfs masks in df) + AppArmor denies host sensors/DMI/kernel info
+SECURITY_VERSION = "sec7"
 INIT_SCRIPT = Path(__file__).resolve().parent / "assets" / "surplus-init"
+BENCH_SCRIPT = Path(__file__).resolve().parent / "assets" / "surplus-bench"  # `surplus-bench` in every instance
+
+
+def _sec() -> str:
+    # created without LXCFS (it was down) -> recreated with it at the next start once it is up
+    return SECURITY_VERSION + ("+lxcfs" if vcpu.lxcfs_ok() else "") + ("+aa" if vcpu.apparmor_ok() else "") + \
+        ("+rt" if vcpu.apparmor_ok() and vcpu.runtime_ok() else "")
 
 
 def gpu_signature(alloc: Allocation | None) -> str:
     """What is baked into a container at create time (security options, devices, HAMi limits)."""
     if not alloc or not alloc.gpus:
-        return f"{SECURITY_VERSION}|none"
-    return f"{SECURITY_VERSION}|" + json.dumps([[g.uuid, g.mem_limit_mib, g.sm_limit_pct] for g in alloc.gpus])
+        return f"{_sec()}|none"
+    return f"{_sec()}|" + json.dumps([[g.uuid, g.mem_limit_mib, g.sm_limit_pct] for g in alloc.gpus])
 
 
 def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dict, data_dir: Path,
            inst_dir: Path, vgpu_lib: Path, password: str, ssh_pubkey: str | None) -> str:
     name = container_name(iid)
-    shm = max(1, min(alloc.mem_gb // 2, 32))
+    shm = max(64, min(alloc.mem_mib // 2, 32 << 10))   # MiB
+    write_secret(inst_dir, password)
     args = [
         "create", "--name", name, "--hostname", hostname[:63] or name,
         "--label", f"{LABEL}={iid}", "--init",
@@ -51,13 +66,17 @@ def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dic
         # the kernel OOM killer takes instance processes before the platform and system services
         "--oom-score-adj", "500",
         "--cpuset-cpus", ",".join(map(str, alloc.cpus)), "--cpuset-mems", ",".join(map(str, alloc.mems)),
-        "--memory", f"{alloc.mem_gb}g", "--memory-swap", f"{alloc.mem_gb}g",
-        "--shm-size", f"{shm}g", "--pids-limit", "8192", "--ulimit", "memlock=-1:-1",
+        "--memory", f"{alloc.mem_mib}m", "--memory-swap", f"{alloc.mem_mib}m",
+        *cpu_quota_args(alloc),
+        "--shm-size", f"{shm}m", "--pids-limit", "8192", "--ulimit", "memlock=-1:-1",
         "-p", f"{ports['ssh']}:22", "-p", f"{ports['jupyter']}:8888", "-p", f"{ports['app']}:6006",
         "-v", f"{data_dir}:/root/data",
         # the node's own init (TLS Jupyter, host keys) also for saved user images
         "-v", f"{INIT_SCRIPT}:/usr/local/bin/surplus-init:ro",
+        "-v", f"{BENCH_SCRIPT}:/usr/local/bin/surplus-bench:ro",
         "-e", f"SURPLUS_PASSWORD={password}",
+        # the current password (rotations go here; the environment keeps the first one)
+        "-v", f"{inst_dir / 'secret'}:/run/surplus:ro",
         "-e", f"SURPLUS_SSH_PUBKEY={ssh_pubkey or ''}",
         # OMP/MKL thread counts are set by surplus-init from the live cpuset at every
         # start; a -e value here would go stale after `docker update` on resize
@@ -65,32 +84,135 @@ def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dic
     if alloc.gpus:
         uuids = ",".join(g.uuid for g in alloc.gpus)
         args += ["--gpus", f'"device={uuids}"', "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"]
-        limited = [g for g in alloc.gpus if g.mem_limit_mib is not None]
-        if limited:
-            hami = inst_dir / "hami"
-            hami.mkdir(parents=True, exist_ok=True)
-            preload = inst_dir / "ld.so.preload"
-            preload.write_text("/usr/local/hami/libvgpu.so\n")
-            args += [
-                "-v", f"{vgpu_lib}:/usr/local/hami/libvgpu.so:ro",
-                "-v", f"{preload}:/etc/ld.so.preload:ro",
-                "-v", f"{hami}:/var/run/hami",
-                "-e", "CUDA_DEVICE_MEMORY_SHARED_CACHE=/var/run/hami/cudevshr.cache",
-                "-e", "LIBCUDA_LOG_LEVEL=0",
-            ]
-            for i, g in enumerate(alloc.gpus):
-                if g.mem_limit_mib is not None:
-                    args += ["-e", f"CUDA_DEVICE_MEMORY_LIMIT_{i}={g.mem_limit_mib}m",
-                             "-e", f"CUDA_DEVICE_SM_LIMIT_{i}={g.sm_limit_pct}"]
+        # HAMi on every GPU instance: slices get their memory/SM limits from it, and all GPU
+        # instances get NVML filtered to their own processes and utilisation (patched HAMi-core,
+        # node/hami/); a whole card sets no limit, so nothing else changes for it
+        hami = inst_dir / "hami"
+        hami.mkdir(parents=True, exist_ok=True)
+        preload = inst_dir / "ld.so.preload"
+        preload.write_text("/usr/local/hami/libvgpu.so\n")
+        args += [
+            "-v", f"{vgpu_lib}:/usr/local/hami/libvgpu.so:ro",
+            "-v", f"{preload}:/etc/ld.so.preload:ro",
+            "-v", f"{hami}:/var/run/hami",
+            "-e", "CUDA_DEVICE_MEMORY_SHARED_CACHE=/var/run/hami/cudevshr.cache",
+            "-e", "LIBCUDA_LOG_LEVEL=0",
+        ]
+        for i, g in enumerate(alloc.gpus):
+            if g.mem_limit_mib is not None:
+                args += ["-e", f"CUDA_DEVICE_MEMORY_LIMIT_{i}={g.mem_limit_mib}m",
+                         "-e", f"CUDA_DEVICE_SM_LIMIT_{i}={g.sm_limit_pct}"]
+    vcpu.sync(name, alloc.cpus, alloc.mems, alloc.mem_mib << 20)
+    args += vcpu.mounts(name)
     args.append(image)
     docker(*args)
     return name
 
 
+def write_secret(inst_dir: Path, password: str) -> None:
+    d = inst_dir / "secret"
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    tmp = d / "password.tmp"
+    tmp.write_text(password)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, d / "password")   # the directory is mounted, so a rename shows inside too
+
+
+def has_secret_mount(name: str) -> bool:
+    try:
+        out = docker("inspect", "-f", "{{range .Mounts}}{{.Destination}} {{end}}", name, timeout=30)
+    except DockerError:
+        return False
+    return "/run/surplus" in out.split()
+
+
+def rotate_password(name: str, password: str) -> tuple[bool, list[str]]:
+    """Change root's password and the Jupyter token in a running container. Returns whether
+    Jupyter was restarted with the new token, and the authorized SSH keys found inside."""
+    docker("exec", "-i", name, "chpasswd", stdin=f"root:{password}\n", timeout=60)
+    restarted = False
+    try:
+        docker("exec", name, "grep", "-q", "new-password", "/usr/local/bin/surplus-init", timeout=30)
+        docker("exec", "-i", name, "/usr/local/bin/surplus-init", "--new-password", stdin=password + "\n", timeout=60)
+        restarted = True
+    except DockerError:
+        pass   # an older init script: root's password changed; Jupyter keeps its token until restart
+    try:
+        keys = docker("exec", name, "cat", "/root/.ssh/authorized_keys", timeout=30)
+    except DockerError:
+        keys = ""
+    return restarted, [k.strip() for k in keys.splitlines() if k.strip() and not k.startswith("#")]
+
+
+CPU_PERIOD_US = 100_000
+
+
+def cpu_quota_args(alloc: Allocation) -> list[str]:
+    """cpu.max for a fractional instance, none otherwise. --cpu-period/--cpu-quota rather than
+    --cpus: `docker update --cpu-quota -1` clears it for good, while a --cpus value stays in the
+    container's config (`--cpus 0` does not clear it) and comes back at the next start."""
+    if alloc.cpu_quota is None:
+        return ["--cpu-quota", "-1"]
+    return ["--cpu-period", str(CPU_PERIOD_US), "--cpu-quota", str(int(round(alloc.cpu_quota * CPU_PERIOD_US)))]
+
+
+# Start-up boost for fractional instances: for the first BOOST_S seconds after a start the CPU quota
+# is lifted (the instance may use its whole thread) at a low cpu.weight, so starting sshd/Jupyter
+# (a few CPU-seconds of Python imports, ~4x longer at 0.25 CPU) is quick, while busy neighbours on
+# the shared thread still get their own quota first. Then the quota from the spec comes back.
+BOOST_S = 30
+BOOST_WEIGHT = 10
+
+
+def _scope_dir(name: str) -> Path | None:
+    cid = container_id(name)
+    p = Path(f"/sys/fs/cgroup/system.slice/docker-{cid}.scope")
+    return p if p.is_dir() else next(Path("/sys/fs/cgroup").glob(f"**/docker-{cid}.scope"), None)
+
+
+def quota_line(alloc: Allocation) -> str:
+    q = "max" if alloc.cpu_quota is None else str(int(round(alloc.cpu_quota * CPU_PERIOD_US)))
+    return f"{q} {CPU_PERIOD_US}"
+
+
+def apply_quota(name: str, alloc: Allocation) -> None:
+    """Put the spec's cpu.max back (after a boost a node restart may have cut short)."""
+    scope = _scope_dir(name)
+    if scope:
+        (scope / "cpu.max").write_text(quota_line(alloc))
+
+
+def boot_boost(name: str, alloc: Allocation, seconds: float = BOOST_S) -> bool:
+    if alloc.cpu_quota is None:
+        return False
+    try:
+        scope = _scope_dir(name)
+        if not scope:
+            return False
+        weight = (scope / "cpu.weight").read_text().strip()
+        (scope / "cpu.weight").write_text(str(BOOST_WEIGHT))
+        (scope / "cpu.max").write_text(f"max {CPU_PERIOD_US}")
+    except (OSError, DockerError):
+        return False
+
+    def restore() -> None:
+        try:
+            (scope / "cpu.max").write_text(quota_line(alloc))
+            (scope / "cpu.weight").write_text(weight)
+        except OSError:
+            pass        # container already gone
+    t = threading.Timer(seconds, restore)
+    t.daemon = True
+    t.start()
+    return True
+
+
 def update_resources(name: str, alloc: Allocation) -> None:
     docker("update", "--cpuset-cpus", ",".join(map(str, alloc.cpus)),
-           "--cpuset-mems", ",".join(map(str, alloc.mems)),
-           "--memory", f"{alloc.mem_gb}g", "--memory-swap", f"{alloc.mem_gb}g", name)
+           "--cpuset-mems", ",".join(map(str, alloc.mems)), *cpu_quota_args(alloc),
+           "--memory", f"{alloc.mem_mib}m", "--memory-swap", f"{alloc.mem_mib}m", name)
+    vcpu.sync(name, alloc.cpus, alloc.mems, alloc.mem_mib << 20)
 
 
 def snapshot(name: str, iid: str) -> str:
@@ -114,7 +236,9 @@ def image_info(tag: str) -> dict:
     d = json.loads(docker("image", "inspect", "--format", "{{json .}}", tag, timeout=60))
     labels = (d.get("Config") or {}).get("Labels") or {}
     return {"tag": tag, "size_gb": round(d.get("Size", 0) / 1e9, 2),
-            "created": d.get("Created"), "title": labels.get("surplus.title") or labels.get("org.opencontainers.image.title")}
+            "created": d.get("Created"), "title": labels.get("surplus.title") or labels.get("org.opencontainers.image.title"),
+            # images built from images/base carry surplus.jupyter=1|0; unknown (None) = assume it has one
+            "jupyter": {"1": True, "0": False}.get(labels.get("surplus.jupyter", ""))}
 
 
 def list_tags(repo_prefixes: list[str]) -> list[str]:
@@ -143,6 +267,7 @@ def stop(name: str, timeout: int = 20) -> None:
 
 def remove(name: str) -> None:
     docker("rm", "-f", name)
+    vcpu.drop(name)
 
 
 def remove_image(tag: str) -> None:
@@ -166,6 +291,10 @@ def exists(name: str) -> bool:
         return True
     except DockerError:
         return False
+
+
+def container_id(name: str) -> str:
+    return docker("inspect", "--format", "{{.Id}}", name, timeout=30).strip()
 
 
 def is_running(name: str) -> bool:
