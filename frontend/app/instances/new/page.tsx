@@ -21,7 +21,7 @@ const PARAM_FIELDS: Record<string, { key: string; label: string; type: "number" 
   train_small: [{ key: "model_m", label: "模型参数量（M）", type: "number", def: "100" }],
   web_service: [
     { key: "traffic", label: "访问量", type: "select", def: "low",
-      options: [["low", "个人 / 小工具"], ["mid", "每秒几十个请求"], ["high", "每秒上百个请求"]] },
+      options: [["low", "个人 / 小工具（每秒一两百以内）"], ["mid", "每秒几百个请求"], ["high", "每秒上千个请求"]] },
   ],
   data_science: [{ key: "data_gb", label: "数据量（GB，文件大小）", type: "number", def: "2" }],
   llm_serve: [

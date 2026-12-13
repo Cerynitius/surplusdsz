@@ -145,14 +145,18 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
         cpus, mem, disk = 0.25, 0.5, 10
         reasons.append("最小规格：0.25 个 CPU、0.5 GB 内存，够开终端、装软件、写代码；闲着时几乎不花钱")
         reasons.append("要在 Jupyter 里跑带 GPU 的作业，选「Jupyter 调试 / 课程作业」（带 3 GB 显存）")
+        reasons.append("实测速度约为 2 线程实例的 1/4：pip 装 requests + rich 约 70 秒，Python 启动一次约 0.4 秒；"
+                       "装软件时内存会顶到 0.5 GB（多是文件缓存），能装完。要同时开几个常驻程序就把内存加到 1 GB")
         reasons.append("跑起来嫌慢可以随时改规格；内存不够时还能临时借（见置顶公告）")
     elif workload == "web_service":
         t = params.get("traffic", "low")
         cpus, mem = {"low": (0.5, 1), "mid": (2, 4), "high": (4, 8)}.get(t, (0.5, 1))
         disk = 20
-        reasons.append({"low": "个人网站、小 API、定时爬虫、聊天机器人：0.5 个 CPU、1 GB 内存足够",
-                        "mid": "每秒几十个请求、带数据库：2 线程、4 GB",
-                        "high": "每秒上百个请求或要跑多个服务：4 线程、8 GB"}.get(t, ""))
+        reasons.append({"low": "个人网站、小 API、定时爬虫、聊天机器人（每秒一两百个请求以内）：0.5 个 CPU、1 GB 内存足够",
+                        "mid": "每秒几百个请求、带数据库：2 线程、4 GB",
+                        "high": "每秒上千个请求，或者要同时跑好几个服务：4 线程、8 GB"}.get(t, ""))
+        reasons.append("实测：最简单的处理（查一次 SQLite、返回 20 条 JSON）每个 CPU 每秒约 1100 个请求（0.5 个 CPU 约 570 个）；"
+                       "用 Django / Flask 这类框架、渲染模板时，每个请求要多花几倍 CPU，上面的档位已按这个余量划分")
         reasons.append("对外访问用实例页里映射的端口；不带 GPU")
     elif workload == "cpu_batch":
         threads = int(params.get("threads") or 16)
@@ -163,7 +167,8 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
         cpus = 4 if d < 5 else 8
         mem = max(2 * cpus, int(math.ceil((3 * d + 2) / 4) * 4))     # at least 2 GB per thread, as CPU batch work
         disk = max(20, int(math.ceil((3 * d + 10) / 10) * 10))
-        reasons.append(f"pandas 读进内存后通常是文件大小的 2–3 倍，处理时还要复制：{d:g} GB 数据配 {mem} GB 内存")
+        reasons.append(f"pandas 读进内存后通常是文件大小的 2–3 倍，处理时还要复制：{d:g} GB 数据配 {mem} GB 内存"
+                       "（实测 1.8 GB CSV 在 4 线程 8 GB 的实例里：进程峰值 5.0 GB，读入 4.7 秒，排序 6.2 秒）")
         reasons.append(f"{cpus} 线程：XGBoost / LightGBM / sklearn 的 n_jobs 能用满；不带 GPU")
         reasons.append("这里按数据量配内存；如果是按线程数开的大批量处理（分词、转格式、编译），选「数据预处理 / 编译 / 纯 CPU 计算」")
         if d > 30:
@@ -205,7 +210,8 @@ def recommend(workload: str, params: dict, node: dict, gpu_name_hint: str = "") 
         per_card_cpu = 10 if workload == "cv_train" else 6
         cpus = max(4, math.ceil(per_card_cpu * card_equiv / 2) * 2)
         if workload == "cv_train":
-            reasons.append("数据增强 / 解码吃 CPU：每张卡配约 10 个线程给 DataLoader")
+            reasons.append("数据增强 / 解码吃 CPU：每张卡配约 10 个线程给 DataLoader。实测 10 线程的实例约供应 1100 张/秒"
+                           "（224 随机裁剪 + 翻转，num_workers=9）；ResNet-18 这类小模型 GPU 吃得更快，可以把线程加上去")
         if workload == "rl_sim":
             envs = max(1, int(float(params.get("envs") or 16)))
             cpus = max(4, int(math.ceil(envs / 2) * 2))
