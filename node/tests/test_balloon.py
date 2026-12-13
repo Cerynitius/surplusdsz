@@ -170,3 +170,21 @@ def test_elastic_move_skips_fractional_cores_and_caps_when_none_free(tmp_path, m
     running = [i for i in st.list() if i.alloc.get("cpu_quota") is None]
     b._elastic(running, {"own": 2.0, "gst": 2.0, "x": 0.0})
     assert st.get("gst").alloc["cpus"] == [1, 5] and b.squeezed["gst"] == 0.4
+    # an odd guest (1 CPU on thread 1, spare 5 held) moves to a whole free core and holds all of it
+    put("x", {"cpus": [], "mems": [0], "mem_gb": 1})
+    put("gst", {"cpus": [1], "hold": [1, 5], "mems": [0], "mem_gb": 1, "loaned": [1]})
+    b.squeezed = {}
+    running = [i for i in st.list() if i.alloc.get("cpu_quota") is None]
+    b._elastic(running, {"own": 2.0, "gst": 1.0, "x": 0.0})
+    g = st.get("gst").alloc
+    assert g["cpus"] == [3] and g["hold"] == [3, 7] and g["loaned"] == []
+
+
+def test_odd_instance_borrows_its_own_spare_thread_first_and_nobody_else_does():
+    sib = lambda c: (c % 16, c % 16 + 16)
+    # one CPU on thread 0; its core's spare thread 16 is free but held
+    one = Member("one", [0], busy_cores=1.0, idle_ticks=0, pressure=0.5)
+    other = Member("o", [2, 18], busy_cores=2.0, idle_ticks=0, pressure=0.5)
+    out = plan([one, other], free=[16, 3, 19], node_of=lambda c: 0, p=P, siblings=sib)
+    assert out["one"] == [16]
+    assert 16 not in out["o"]

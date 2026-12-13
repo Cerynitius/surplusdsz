@@ -186,10 +186,13 @@ def test_tenants_never_share_a_physical_core():
     for n in (3, 1, 5, 2, 1):
         allocs.append(al.allocate(Spec(n, 4), allocs))
     for a in allocs:
-        assert all((c + 44) % 88 in a.cpus for c in a.cpus)      # every core complete
-    cores = [{c % 44 for c in a.cpus} for a in allocs]
+        assert all((c + 44) % 88 in a.held for c in a.held)      # every held core complete
+        assert set(a.cpus) <= set(a.held)
+    cores = [{c % 44 for c in a.held} for a in allocs]
     assert sum(len(c) for c in cores) == len(set().union(*cores))  # no core in two instances
-    assert len(allocs[0].cpus) == 4 and len(allocs[1].cpus) == 2   # odd requests rounded up
+    # odd requests hold the whole last core but run on exactly what they asked for
+    assert [len(a.cpus) for a in allocs] == [3, 1, 5, 2, 1]
+    assert [len(a.held) for a in allocs] == [4, 2, 6, 2, 2]
 
 
 def test_restart_keeps_only_whole_cores_of_the_old_allocation():
@@ -296,3 +299,25 @@ def test_loaned_survives_round_trip():
     from surplus_node.allocator import Allocation
     a = Allocation(cpus=[1, 45], mems=[0], mem_gb=4, loaned=[1, 45])
     assert Allocation.from_dict(a.to_dict()).loaned == [1, 45]
+
+
+
+def test_odd_request_runs_on_its_threads_and_holds_the_spare():
+    al = mk()
+    one = al.allocate(Spec(1, 2), [])
+    assert len(one.cpus) == 1 and len(one.held) == 2 and one.cpu_quota is None
+    spare = (set(one.held) - set(one.cpus)).pop()
+    assert abs(spare - one.cpus[0]) == 44                 # the same core's other thread
+    three = al.allocate(Spec(3, 4), [one])
+    assert len(three.cpus) == 3 and len(three.held) == 4 and spare not in three.held
+    even = al.allocate(Spec(2, 2), [one, three])
+    assert even.hold == [] and len(even.cpus) == 2
+    # restart on the same cores keeps the same cpuset
+    again = al.allocate(Spec(3, 4), [one, even], prefer=three)
+    assert again.cpus == three.cpus and again.held == three.held
+    # a held spare is never given to anyone else
+    rest = al.allocate(Spec(76, 8), [one, three, even])
+    assert set(rest.held).isdisjoint(one.held) and set(rest.held).isdisjoint(three.held)
+    from surplus_node.allocator import Allocation
+    b = Allocation.from_dict(one.to_dict())
+    assert b.cpus == one.cpus and b.held == one.held and b.cpu_quota is None

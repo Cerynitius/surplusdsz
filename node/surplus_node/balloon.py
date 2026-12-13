@@ -347,17 +347,20 @@ class Balloon:
                     for core in self.manager.topo.nodes[node]:
                         if all(t in self.manager.alloc.cpu_allocatable and t not in held for t in core.threads):
                             free_cores.append(list(core.threads))
-                new = []
+                whole = []
                 for core in free_cores:
-                    if len(new) >= len(want):
+                    if len(whole) >= len(want):
                         break
-                    new += core
-                if len(new) >= len(want):
-                    new = new[:len(want)] if len(new) > len(want) else new
+                    whole += core
+                if len(whole) >= len(want):
+                    new = whole[:len(want)]       # an odd count leaves the last core's spare thread empty
                     alloc["cpus"] = sorted([c for c in alloc["cpus"] if c not in want] + new)
                     alloc["mems"] = sorted({self.manager.topo.node_of(c) for c in alloc["cpus"]})
+                    if alloc.get("hold"):         # odd request: it holds whole cores
+                        gone_cores = {s for c in want for s in self.siblings(c)}
+                        alloc["hold"] = sorted((set(alloc["hold"]) - gone_cores) | set(whole))
                     loaned = [c for c in loaned if c not in want]
-                    held |= set(new)
+                    held |= set(whole)
                     self.squeezed.pop(inst.id, None)        # cap goes; recomputed next tick if still needed
                     try:
                         docker_ops.docker("update", "--cpuset-mems", ",".join(map(str, alloc["mems"])),

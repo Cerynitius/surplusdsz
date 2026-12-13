@@ -100,6 +100,8 @@ class Allocation:
     # fractional CPU: cpu.max quota in CPUs, and the whole core it shares with other fractional
     # instances (its sibling thread stays idle: per-instance core-sched cookies would not let two
     # tenants run on it at once anyway, so a core gives fractional tenants 1.0 CPU in all)
+    # (hold is also used by an odd whole-core request: cpus = the n threads it asked for, hold =
+    # the whole cores they sit on; the spare hyperthread stays empty, see _odd)
     cpu_quota: float | None = None
     hold: list[int] = field(default_factory=list)
     # elastic CPU: threads of cpus that belonged to an instance idle at allocation time. Their owner
@@ -242,18 +244,32 @@ class Allocator:
             cpus, hold = self._pick_shared(float(spec.cpus), u["shared_cores"], used, gpu_nodes, prefer)
             quota: float | None = float(spec.cpus)
         else:
-            hold, quota = [], None
+            quota = None
             try:
-                cpus = self._pick_cpus(int(spec.cpus), used, gpu_nodes, prefer)
+                hold = self._pick_cpus(int(spec.cpus), used, gpu_nodes, prefer)
             except AllocationError:
-                soft = set(idle) - (set(prefer.cpus) if prefer else set())
+                soft = set(idle) - (set(prefer.held) if prefer else set())
                 if not soft:
                     raise
-                cpus = self._pick_cpus(int(spec.cpus), used, gpu_nodes, None, soft=soft)
+                hold = self._pick_cpus(int(spec.cpus), used, gpu_nodes, None, soft=soft)
+            cpus, hold = self._odd(int(spec.cpus), hold, prefer)
         loaned = sorted(set(cpus) & set(idle)) if quota is None else []
         mems = sorted({self.topo.node_of(c) for c in cpus})
         return Allocation(cpus=cpus, mems=mems, mem_gb=spec.mem_gb, gpus=gpus, cpu_quota=quota, hold=hold,
                           loaned=loaned)
+
+    def _odd(self, n: int, threads: list[int], prefer: Allocation | None) -> tuple[list[int], list[int]]:
+        """(cpus, hold) from whole cores. An odd request runs on n threads only: one core's
+        other hyperthread is held (nobody else gets it) but left out of the cpuset, so nproc and
+        the CPU it can use match the request (12-14: 1 CPU on both threads of a core scored like
+        2; capping it with cpu.max instead left nproc at 2, and 2 processes on 1.0 CPU of quota
+        ran at 0.41 of one process)."""
+        if len(threads) <= n:
+            return threads, []
+        if prefer and sorted(prefer.held) == sorted(threads) and len(prefer.cpus) == n:
+            return list(prefer.cpus), list(threads)       # same cores again: same cpuset
+        spare = max(threads)                              # one thread of the last core
+        return [t for t in threads if t != spare], list(threads)
 
     def _pick_shared(self, quota: float, shared: dict[int, dict], used: set[int], gpu_nodes: list[int],
                      prefer: Allocation | None) -> tuple[list[int], list[int]]:
@@ -326,15 +342,15 @@ class Allocator:
         # Whole physical cores only. Two tenants on the hyperthreads of one core could read
         # each other's data through the core (MDS / MMIO / TAA report "SMT vulnerable" on
         # this class of CPU), and core scheduling (coresched.py) would make them take turns,
-        # so neither would get its guarantee. An odd request gets its core's other thread
-        # too (billing follows the request, not the cpuset).
+        # so neither would get its guarantee. An odd request takes its last core whole and
+        # leaves the spare thread empty (allocate / _odd).
         blocked = (used - soft) | self.reserved_cpus     # soft: idle owners' cores, used last
 
         def whole(core) -> bool:
             return all(t not in blocked for t in core.threads)
 
         if prefer:
-            mine = set(prefer.cpus)
+            mine = set(prefer.held)
             keep: list[int] = []
             for cores in self.topo.nodes.values():
                 for core in cores:
