@@ -149,11 +149,11 @@ export default function InstanceDetailPage() {
   return (
     <div className="space-y-6">
       {inst.node_down_since ? (
-        <section className="border border-danger bg-white p-4 text-sm text-danger">
+        <section className="border border-danger bg-surface p-4 text-sm text-danger">
           这台机器的节点程序从 {formatDateTime(inst.node_down_since)} 起连不上（{inst.node_error ?? "原因未知"}）：现在开不了、停不了实例，状态也可能是旧的。
         </section>
       ) : null}
-      <section className="border border-line bg-white p-6">
+      <section className="border border-line bg-surface p-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <p className="text-sm text-muted">
@@ -247,7 +247,7 @@ export default function InstanceDetailPage() {
       </section>
 
       {owner && edit && !running ? (
-        <section className="border border-line bg-white p-6">
+        <section className="border border-line bg-surface p-6">
           <h2 className="font-medium">改配置（关机状态下）</h2>
           <div className="mt-3 grid gap-4 sm:grid-cols-4">
             <label className="text-sm">
@@ -284,7 +284,7 @@ export default function InstanceDetailPage() {
         </section>
       ) : null}
 
-      <section className="border border-line bg-white p-6">
+      <section className="border border-line bg-surface p-6">
         <h2 className="font-medium">连接</h2>
         {inst.ports ? (
           <div className="mt-3 space-y-2 text-sm">
@@ -327,7 +327,7 @@ export default function InstanceDetailPage() {
       {owner ? <InstanceFiles iid={inst.id} /> : null}
 
       {running && u ? (
-        <section className="border border-line bg-white p-6">
+        <section className="border border-line bg-surface p-6">
           <h2 className="font-medium">用量（最近 {Math.round(u.window_s / 60)} 分钟）</h2>
           <div className="mt-4 space-y-4">
             <Meter label="CPU" stat={{ ...u.cpu_pct, now: u.cpu_pct.now / 100, peak: u.cpu_pct.peak / 100 }} total={inst.alloc?.cpu_quota ?? inst.alloc?.cpus.length ?? inst.spec.cpus} fmt={(v) => `${v.toFixed(inst.spec.cpus < 1 ? 2 : 1)} 线程`} />
@@ -350,7 +350,7 @@ export default function InstanceDetailPage() {
       {owner && d.sharing ? <SharingForm iid={inst.id} sharing={d.sharing} onSaved={load} /> : null}
 
       {owner ? (
-      <section className="border border-line bg-white p-6">
+      <section className="border border-line bg-surface p-6">
         <h2 className="font-medium">配置建议</h2>
         {d.suggestions.length === 0 ? (
           <p className="mt-2 text-sm text-muted">开机跑满 15 分钟后，按实际用量给出升降配建议。</p>
@@ -376,7 +376,7 @@ export default function InstanceDetailPage() {
       </section>
       ) : null}
 
-      <section className="border border-line bg-white p-6">
+      <section className="border border-line bg-surface p-6">
         <div className="flex items-center justify-between">
           <h2 className="font-medium">记录</h2>
           {owner ? (

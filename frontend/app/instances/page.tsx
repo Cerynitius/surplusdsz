@@ -50,7 +50,7 @@ export default function InstancesPage() {
       ) : rows.length === 0 ? (
         <p className="mt-6 text-sm text-muted">还没有实例</p>
       ) : (
-        <ul className="mt-6 border border-line bg-white">
+        <ul className="mt-6 border border-line bg-surface">
           {rows.map((inst) => {
             const u = inst.usage;
             return (

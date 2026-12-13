@@ -35,7 +35,7 @@ export function HomeMachines({ machines, error }: { machines: Machine[] | null; 
           机器目录
           {machines ? <span className="ml-2 text-sm font-normal text-muted">{machines.length} 台</span> : null}
         </h2>
-        <div className="flex border border-line bg-white text-sm">
+        <div className="flex border border-line bg-surface text-sm">
           {FILTERS.map((item) => (
             <button
               key={item.id}
@@ -48,7 +48,7 @@ export function HomeMachines({ machines, error }: { machines: Machine[] | null; 
           ))}
         </div>
       </div>
-      <div className="border border-line bg-white">
+      <div className="border border-line bg-surface">
         <div className={cn("hidden border-b border-line text-sm text-muted", COLS)}>
           <div className="px-4 py-2.5">名称</div>
           <div className="px-4 py-2.5">规格</div>

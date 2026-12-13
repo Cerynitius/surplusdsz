@@ -52,7 +52,7 @@ export function MachineCalendar({
       start: item.start,
       end: item.end,
       display: "background" as const,
-      backgroundColor: "#dbe4ff",
+      backgroundColor: "var(--color-free)",
     }));
     const bookings = machine.bookings.map((booking) => {
       const queued = (booking.queue_ahead ?? 0) > 0;
@@ -64,7 +64,7 @@ export function MachineCalendar({
             : `已占用${booking.renter_id === currentUserId ? " · 我" : ""}`,
         start: parseInstant(booking.start_at),
         end: parseInstant(booking.end_at),
-        backgroundColor: booking.status === "pending" ? (queued ? "#ea580c" : "#c2410c") : "#2f5bd3",
+        backgroundColor: booking.status === "pending" ? (queued ? "var(--color-queue)" : "var(--color-warn)") : "var(--color-accent)",
         borderColor: "transparent",
       };
     });
@@ -160,16 +160,16 @@ export function MachineCalendar({
 
   return (
     <div className="space-y-4">
-      <div className="border border-line bg-white p-3">
+      <div className="border border-line bg-surface p-3">
         <div className="mb-3 flex flex-wrap gap-4 text-xs text-muted">
           <span className="flex items-center gap-1.5">
-            <i className="inline-block h-3 w-3 bg-[#dbe4ff]" /> 可预约
+            <i className="inline-block h-3 w-3 bg-free" /> 可预约
           </span>
           <span className="flex items-center gap-1.5">
-            <i className="inline-block h-3 w-3 bg-[#c2410c]" /> 待审批
+            <i className="inline-block h-3 w-3 bg-warn" /> 待审批
           </span>
           <span className="flex items-center gap-1.5">
-            <i className="inline-block h-3 w-3 bg-[#ea580c]" /> 排队
+            <i className="inline-block h-3 w-3 bg-queue" /> 排队
           </span>
           <span className="flex items-center gap-1.5">
             <i className="inline-block h-3 w-3 bg-accent" /> 已占用
@@ -202,7 +202,7 @@ export function MachineCalendar({
 
       {canBook ? (
         <form
-          className="border border-line bg-white p-5"
+          className="border border-line bg-surface p-5"
           onSubmit={(event) => {
             event.preventDefault();
             void submit();
@@ -251,7 +251,7 @@ export function MachineCalendar({
             <textarea rows={2} className={fieldClass} value={note} onChange={(e) => setNote(e.target.value)} />
           </label>
           {warning ? (
-            <div className="mt-4 border border-[#c2410c] bg-[#fff7f2] px-4 py-3 text-sm text-[#9a3412]">
+            <div className="mt-4 border border-warn bg-warn-bg px-4 py-3 text-sm text-warn-ink">
               {warning}
             </div>
           ) : null}

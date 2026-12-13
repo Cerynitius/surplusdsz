@@ -24,7 +24,7 @@ export default function MyMachinesPage() {
       {machines.length === 0 ? (
         <p className="text-sm text-muted">还没有上架机器</p>
       ) : (
-        <ul className="border border-line bg-white">
+        <ul className="border border-line bg-surface">
           {machines.map((machine) => (
             <li
               key={machine.id}

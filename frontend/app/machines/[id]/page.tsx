@@ -40,12 +40,12 @@ export default function MachineDetailPage() {
   return (
     <div className="space-y-6">
       {machine.node_down_since ? (
-        <section className="border border-danger bg-white p-4 text-sm text-danger">
+        <section className="border border-danger bg-surface p-4 text-sm text-danger">
           这台机器的节点程序从 {formatDateTime(machine.node_down_since)} 起连不上（{machine.node_error ?? "原因未知"}）：现在开不了、停不了实例，状态也可能是旧的。
         </section>
       ) : null}
       {machine.on_demand ? (
-        <div className="flex flex-wrap items-center justify-between gap-4 border border-accent bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border border-accent bg-surface p-5">
           <div className="text-sm">
             <div className="font-medium">这台机器可以按量开实例</div>
             <div className="mt-1 text-muted">
@@ -57,7 +57,7 @@ export default function MachineDetailPage() {
           </Link>
         </div>
       ) : null}
-      <div className="border border-line bg-white p-6">
+      <div className="border border-line bg-surface p-6">
         <p className="text-sm text-muted">{KIND_LABEL[machine.kind]}</p>
         <h1 className="mt-1 text-xl font-semibold">{machine.name}</h1>
         <p className="mt-2 text-sm text-muted">
@@ -133,7 +133,7 @@ export default function MachineDetailPage() {
         ) : null}
       </div>
       {machine.bookable === false && !isOwner ? (
-        <p className="border border-line bg-white px-6 py-4 text-sm text-muted">这台机器不开放预约，只在这里列出规格和机主。</p>
+        <p className="border border-line bg-surface px-6 py-4 text-sm text-muted">这台机器不开放预约，只在这里列出规格和机主。</p>
       ) : null}
       <MachineCalendar
         machine={machine}

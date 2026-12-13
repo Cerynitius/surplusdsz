@@ -75,7 +75,7 @@ export function SharingForm({ iid, sharing, onSaved }: { iid: string; sharing: S
   }
 
   return (
-    <section className="border border-line bg-white p-6">
+    <section className="border border-line bg-surface p-6">
       <h2 className="font-medium">共享</h2>
       <p className="mt-1 text-sm text-muted">
         被共享的人能看到 SSH / Jupyter 连接信息和 root 密码并登录进去；开关机、改配置、释放只有你能做。

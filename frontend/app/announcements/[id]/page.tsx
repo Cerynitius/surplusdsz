@@ -22,7 +22,7 @@ export default function AnnouncementDetailPage() {
   if (!item) return <p className="text-muted">加载中</p>;
 
   return (
-    <article className="border border-line bg-white p-6">
+    <article className="border border-line bg-surface p-6">
       <p className="text-sm">
         <Link href="/announcements" className="text-accent">
           公告

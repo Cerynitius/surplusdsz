@@ -39,7 +39,7 @@ export default function AdminImagesPage() {
       <h1 className="text-xl font-semibold">成员保存的镜像（{rows.length}）</h1>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
       {rows.length === 0 ? <p className="text-sm text-muted">还没有人保存镜像</p> : (
-        <div className="overflow-x-auto border border-line bg-white">
+        <div className="overflow-x-auto border border-line bg-surface">
           <table className="w-full min-w-[720px] text-sm">
             <thead className="border-b border-line">
               <tr><th className={thCls}>镜像</th><th className={thCls}>成员</th><th className={thCls}>机器</th>

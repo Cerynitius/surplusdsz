@@ -25,7 +25,7 @@ export function HomeInstances({ rows, error }: { rows: Instance[] | null; error:
           全部
         </Link>
       </div>
-      <div className="border border-line bg-white">
+      <div className="border border-line bg-surface">
         {error ? (
           <p className="px-4 py-6 text-sm text-danger">{error}</p>
         ) : rows === null ? (

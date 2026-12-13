@@ -139,7 +139,7 @@ function NewInstance() {
       <div className="space-y-6">
         <h1 className="text-xl font-semibold">创建实例</h1>
 
-        <section className="border border-line bg-white p-5">
+        <section className="border border-line bg-surface p-5">
           <label className="text-sm">
             机器
             <select className={fieldClass} value={machineId} onChange={(e) => setMachineId(e.target.value)}>
@@ -164,7 +164,7 @@ function NewInstance() {
           ) : null}
         </section>
 
-        <section className="border border-line bg-white p-5">
+        <section className="border border-line bg-surface p-5">
           <h2 className="font-medium">要跑什么</h2>
           <div className="mt-3 flex flex-wrap gap-2">
             {Object.entries(info?.workloads ?? {}).map(([k, label]) => (
@@ -213,7 +213,7 @@ function NewInstance() {
           ) : null}
         </section>
 
-        <section className="border border-line bg-white p-5">
+        <section className="border border-line bg-surface p-5">
           <h2 className="font-medium">镜像</h2>
           <p className="mt-1 text-xs text-muted">系统盘从这个镜像开始。自己的镜像在实例关机后用「保存镜像」得到，只能在保存它的机器上用。</p>
           <select className={cn(fieldClass, "mt-3")} value={image} onChange={(e) => setImage(e.target.value)}>
@@ -234,7 +234,7 @@ function NewInstance() {
           ) : null}
         </section>
 
-        <section className="border border-line bg-white p-5">
+        <section className="border border-line bg-surface p-5">
           <h2 className="font-medium">配置（可改）</h2>
           <div className="mt-3 grid gap-4 sm:grid-cols-2">
             <label className="text-sm">
@@ -256,7 +256,7 @@ function NewInstance() {
           </div>
         </section>
 
-        <section className="border border-line bg-white p-5">
+        <section className="border border-line bg-surface p-5">
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="text-sm">
               名称
@@ -274,7 +274,7 @@ function NewInstance() {
         </section>
       </div>
 
-      <aside className="h-fit border border-line bg-white p-5 lg:sticky lg:top-20">
+      <aside className="h-fit border border-line bg-surface p-5 lg:sticky lg:top-20">
         <div className="text-sm text-muted">将要创建</div>
         <div className="mt-1 font-medium">{specLine(spec, cardMib)}</div>
         <div className="mt-3 text-xs text-muted">用完请关机或释放，把资源留给别人。</div>

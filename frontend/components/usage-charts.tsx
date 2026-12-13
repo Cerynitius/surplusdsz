@@ -87,7 +87,7 @@ export function UsageCharts({ iid, hasGpu, running }: { iid: string; hasGpu: boo
   const from = to - win;
   const pts = s?.points ?? [];
   return (
-    <section className="border border-line bg-white p-6">
+    <section className="border border-line bg-surface p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-medium">监控</h2>
         <div className="flex gap-1 text-sm">

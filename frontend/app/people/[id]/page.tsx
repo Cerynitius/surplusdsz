@@ -38,7 +38,7 @@ export default function PersonPage() {
         ) : null}
       </header>
 
-      <section className="border border-line bg-white p-5">
+      <section className="border border-line bg-surface p-5">
         {person.bio ? <p className="mb-4">{person.bio}</p> : null}
         <h2 className="mb-2 text-sm text-muted">联系方式</h2>
         <ContactBlock person={person} empty="暂无" />

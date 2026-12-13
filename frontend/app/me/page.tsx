@@ -62,7 +62,7 @@ export default function MePage() {
           }}
         />
       ) : (
-        <section className="border border-line bg-white p-5">
+        <section className="border border-line bg-surface p-5">
           {user.bio ? <p className="mb-4">{user.bio}</p> : null}
           <h2 className="mb-2 text-sm text-muted">联系方式</h2>
           <ContactBlock person={user} empty="暂无" />
@@ -118,7 +118,7 @@ function ProfileForm({
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4 border border-line bg-white p-5">
+    <form onSubmit={submit} className="space-y-4 border border-line bg-surface p-5">
       <label className="block text-sm">
         名称
         <input required className={fieldClass} value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
@@ -211,7 +211,7 @@ function PasswordForm() {
   }
 
   return (
-    <section className="border border-line bg-white p-5">
+    <section className="border border-line bg-surface p-5">
       <div className="flex items-center justify-between">
         <h2 className="text-base font-medium">登录密码</h2>
         <button type="button" className={btnGhost} onClick={() => { setOpen(!open); setMsg(null); }}>

@@ -78,7 +78,7 @@ export default function OpsPage() {
           : "还没有运行记录：确认平台主机上有 /etc/surplus/ops-agent.key，并且 surplus-ops.timer 已启用。"}
       </p>
       {plan ? (
-        <section className="border border-line bg-white p-4 text-sm">
+        <section className="border border-line bg-surface p-4 text-sm">
           <div className="mb-1 text-xs text-muted">{plan.summary} · {formatDateTime(plan.created_at)}</div>
           <div className="whitespace-pre-wrap">{plan.detail}</div>
         </section>
@@ -92,7 +92,7 @@ export default function OpsPage() {
         ))}
       </div>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
-      <div className="overflow-x-auto border border-line bg-white">
+      <div className="overflow-x-auto border border-line bg-surface">
         <table className="w-full min-w-[640px] text-sm">
           <thead>
             <tr><th className={thCls}>时间</th><th className={thCls}>类别</th><th className={thCls}>做了什么</th><th className={thCls}></th></tr>

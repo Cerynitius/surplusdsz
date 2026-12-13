@@ -8,7 +8,7 @@ import { formatRange } from "@/lib/format";
 import { KIND_LABEL, STATUS_LABEL, type Booking, type BookingStatus, type MachineKind } from "@/lib/types";
 
 const TONE: Record<BookingStatus, string> = {
-  pending: "text-[#c2410c]",
+  pending: "text-warn-text",
   approved: "text-accent",
   rejected: "text-muted",
   cancelled: "text-muted",
@@ -47,7 +47,7 @@ export function BookingList({
   }
 
   return (
-    <div className="space-y-px border border-line bg-white">
+    <div className="space-y-px border border-line bg-surface">
       {error ? <p className="px-4 py-3 text-sm text-danger">{error}</p> : null}
       {rows.map((row) => {
         const kind = (row.machine_kind as MachineKind | null) ?? null;
@@ -83,7 +83,7 @@ export function BookingList({
                   </p>
                 ) : null}
                 {row.status === "pending" && (row.queue_ahead ?? 0) > 0 ? (
-                  <p className="mt-1 text-sm text-[#9a3412]">
+                  <p className="mt-1 text-sm text-warn-ink">
                     排队第 {(row.queue_ahead ?? 0) + 1} 位。先到先得，仅当前序申请未通过时才会考虑。
                   </p>
                 ) : null}

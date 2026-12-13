@@ -38,7 +38,7 @@ export default function AdminMachinesPage() {
     <AdminPage isAdmin={user?.is_admin}>
       <h1 className="text-xl font-semibold">全部机器（{rows.length}）</h1>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
-      <div className="overflow-x-auto border border-line bg-white">
+      <div className="overflow-x-auto border border-line bg-surface">
         <table className="w-full min-w-[720px] text-sm">
           <thead className="border-b border-line">
             <tr><th className={thCls}>机器</th><th className={thCls}>机主</th><th className={thCls}>规格</th>

@@ -57,7 +57,7 @@ export default function InvitesPage() {
       </form>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
       {rows.length === 0 ? <p className="text-sm text-muted">还没有邀请码</p> : null}
-      <ul className="border border-line bg-white empty:hidden">
+      <ul className="border border-line bg-surface empty:hidden">
         {rows.map((row) => (
           <li
             key={row.id}

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { TodoSummary } from "@/lib/types";
@@ -54,7 +55,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen">
-      <header className="sticky top-0 z-20 border-b border-line bg-white">
+      <header className="sticky top-0 z-20 border-b border-line bg-surface">
         <div className="mx-auto flex max-w-6xl flex-wrap items-stretch px-4 sm:h-14 sm:flex-nowrap sm:gap-8 sm:px-6">
           <Link href="/" className="flex h-12 shrink-0 items-center gap-2 font-semibold tracking-tight sm:h-auto">
             <img src="/icon.svg" alt="" width={22} height={22} />
@@ -99,6 +100,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ) : null}
           </nav>
           <div className="ml-auto flex shrink-0 items-center gap-4 text-sm sm:ml-0">
+            <ThemeToggle />
             <Link href="/me" className="hidden text-muted hover:text-ink sm:inline">
               {user.display_name}
             </Link>

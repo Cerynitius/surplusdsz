@@ -150,7 +150,7 @@ export function HomeCompute({ machines, error }: { machines: Machine[] | null; e
       <div className="mb-3 flex items-baseline justify-between gap-3">
         <h2 className="text-base font-medium">按量实例 · 现在空闲</h2>
       </div>
-      <div className="border border-line bg-white">
+      <div className="border border-line bg-surface">
         {machines === null && error ? (
           <p className="px-4 py-6 text-sm text-danger">{error}</p>
         ) : machines === null ? (

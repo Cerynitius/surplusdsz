@@ -52,7 +52,7 @@ export default function MyImagesPage() {
       ) : imgs.length === 0 ? (
         <p className="text-sm text-muted">还没有镜像</p>
       ) : (
-        <div className="overflow-x-auto border border-line bg-white">
+        <div className="overflow-x-auto border border-line bg-surface">
           <table className="w-full min-w-[720px] text-sm">
             <thead className="border-b border-line text-left text-muted">
               <tr>

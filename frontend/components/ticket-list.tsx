@@ -8,7 +8,7 @@ import { TICKET_CATEGORY_LABEL, TICKET_SCOPE_LABEL, TICKET_STATUS_LABEL, type Ti
 export function TicketList({ rows, empty, showCreator = true }: { rows: Ticket[]; empty: string; showCreator?: boolean }) {
   if (rows.length === 0) return <p className="text-sm text-muted">{empty}</p>;
   return (
-    <ul className="border border-line bg-white">
+    <ul className="border border-line bg-surface">
       {rows.map((t) => (
         <li key={t.id} className="border-b border-line last:border-b-0">
           <Link href={`/tickets/${t.id}`} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm hover:bg-canvas">
@@ -23,7 +23,7 @@ export function TicketList({ rows, empty, showCreator = true }: { rows: Ticket[]
               </div>
             </div>
             <span className={cn("px-1.5 text-xs leading-5",
-              t.status === "open" ? "bg-[#c2410c] text-white" : t.status === "in_progress" ? "bg-accent text-white" : "border border-line text-muted")}>
+              t.status === "open" ? "bg-warn text-white" : t.status === "in_progress" ? "bg-accent text-white" : "border border-line text-muted")}>
               {TICKET_STATUS_LABEL[t.status]}
             </span>
           </Link>

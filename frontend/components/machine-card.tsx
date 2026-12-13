@@ -14,8 +14,8 @@ export function MachineTable({ machines }: { machines: Machine[] }) {
   }
 
   return (
-    <div className="overflow-x-auto border border-line bg-white">
-      <div className={`${COLS} border-b border-line bg-[#fafafa] text-sm text-muted`}>
+    <div className="overflow-x-auto border border-line bg-surface">
+      <div className={`${COLS} border-b border-line bg-subtle text-sm text-muted`}>
         <div className="px-4 py-2.5">名称</div>
         <div className="px-4 py-2.5">规格</div>
         <div className="px-4 py-2.5">环境</div>

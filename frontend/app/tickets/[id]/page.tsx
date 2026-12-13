@@ -50,11 +50,11 @@ export default function TicketPage() {
   return (
     <div className="max-w-3xl space-y-6">
       <p className="text-sm text-muted"><Link href="/me/inbox" className="text-accent">待办</Link> · 工单</p>
-      <section className="border border-line bg-white p-5">
+      <section className="border border-line bg-surface p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <h1 className="min-w-0 text-xl font-semibold break-words">{t.title}</h1>
           <span className={cn("px-1.5 text-xs leading-5",
-            t.status === "open" ? "bg-[#c2410c] text-white" : t.status === "in_progress" ? "bg-accent text-white" : "border border-line text-muted")}>
+            t.status === "open" ? "bg-warn text-white" : t.status === "in_progress" ? "bg-accent text-white" : "border border-line text-muted")}>
             {TICKET_STATUS_LABEL[t.status]}
           </span>
         </div>
@@ -71,7 +71,7 @@ export default function TicketPage() {
         <h2 className="mb-3 font-medium">记录</h2>
         <ol className="space-y-3">
           {t.events.filter((e) => e.kind !== "created").map((e, i) => (
-            <li key={i} className={e.kind === "comment" ? "border border-line bg-white p-4 text-sm" : "px-1 text-xs text-muted"}>
+            <li key={i} className={e.kind === "comment" ? "border border-line bg-surface p-4 text-sm" : "px-1 text-xs text-muted"}>
               <div className={e.kind === "comment" ? "mb-1 text-xs text-muted" : ""}>
                 {e.author.display_name} {EVENT_TEXT[e.kind] ?? e.kind} · {formatDateTime(e.created_at)}
                 {e.kind !== "comment" && e.body ? `：${e.body}` : ""}
@@ -83,7 +83,7 @@ export default function TicketPage() {
         </ol>
       </section>
 
-      <section className="space-y-3 border border-line bg-white p-5">
+      <section className="space-y-3 border border-line bg-surface p-5">
         <textarea className={fieldClass} rows={4} value={note} onChange={(e) => setNote(e.target.value)}
           placeholder={t.can_handle ? "回复，或写处理说明 / 驳回原因" : "补充说明"} />
         {error ? <p className="text-sm text-danger">{error}</p> : null}

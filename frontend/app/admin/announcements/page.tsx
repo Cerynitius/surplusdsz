@@ -68,7 +68,7 @@ export default function AdminAnnouncementsPage() {
   return (
     <AdminPage isAdmin={user?.is_admin}>
       <h1 className="text-xl font-semibold">公告（{rows.length}）</h1>
-      <form onSubmit={onSubmit} className="space-y-4 border border-line bg-white p-5">
+      <form onSubmit={onSubmit} className="space-y-4 border border-line bg-surface p-5">
         <label className="block text-sm">
           标题
           <input required className={fieldClass} value={title} onChange={(e) => setTitle(e.target.value)} />
@@ -87,7 +87,7 @@ export default function AdminAnnouncementsPage() {
         </button>
       </form>
       {rows.length === 0 ? <p className="text-sm text-muted">还没有公告</p> : null}
-      <ul className="border border-line bg-white empty:hidden">
+      <ul className="border border-line bg-surface empty:hidden">
         {rows.map((row) => (
           <li key={row.id} className="flex items-start justify-between gap-4 border-b border-line px-4 py-3 text-sm last:border-b-0">
             <div className="min-w-0">

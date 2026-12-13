@@ -38,7 +38,7 @@ export function NodeConfigForm({ machineId }: { machineId: string }) {
   }
 
   return (
-    <form className="mt-6 space-y-4 border border-line bg-white p-5" onSubmit={save}>
+    <form className="mt-6 space-y-4 border border-line bg-surface p-5" onSubmit={save}>
       <h2 className="font-medium">按量实例</h2>
       <p className="text-sm text-muted">
         机器上跑 surplus-node 后，成员可以随时开容器实例。日历预约照常可用。

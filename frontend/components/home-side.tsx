@@ -25,7 +25,7 @@ export function HomeTodo({ summary }: { summary: TodoSummary | null }) {
   return (
     <section>
       <Head title="待办" href="/me/inbox" link="去处理" />
-      <ul className="border border-line bg-white">
+      <ul className="border border-line bg-surface">
         {rows.map((r) => (
           <li key={r.label} className="border-b border-line last:border-b-0">
             <Link href="/me/inbox" className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm hover:bg-canvas">
@@ -49,7 +49,7 @@ export function HomeBookings({ rows }: { rows: Booking[] | null }) {
   return (
     <section>
       <Head title="我的预约" href="/me/bookings" link="全部" />
-      <div className="border border-line bg-white">
+      <div className="border border-line bg-surface">
         {rows === null ? (
           <p className="px-4 py-4 text-sm text-muted">加载中</p>
         ) : upcoming.length === 0 ? (
@@ -84,7 +84,7 @@ export function HomeAnnouncements({ rows }: { rows: Announcement[] | null }) {
   return (
     <section>
       <Head title="公告" href="/announcements" link="全部" />
-      <div className="border border-line bg-white">
+      <div className="border border-line bg-surface">
         {rows === null ? (
           <p className="px-4 py-4 text-sm text-muted">加载中</p>
         ) : rows.length === 0 ? (

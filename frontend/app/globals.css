@@ -8,8 +8,64 @@
   --color-accent: #2f5bd3;
   --color-accent-hover: #2448b0;
   --color-danger: #b42318;
+  --color-surface: #ffffff;
+  --color-subtle: #fafafa;
+  --color-warn: #c2410c;
+  --color-warn-text: #c2410c;
+  --color-warn-ink: #9a3412;
+  --color-warn-bg: #fff7f2;
+  --color-queue: #ea580c;
+  --color-free: #dbe4ff;
+  --color-free-day: #eef2ff;
+  --color-pending-day: #ffedd5;
   --font-sans: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
     ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Dark theme: data-theme="dark", or "auto" (no choice saved) on a system in dark mode.
+   The script in layout.tsx sets data-theme before first paint. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-canvas: #0f1115;
+  --color-surface: #171a21;
+  --color-subtle: #1c2028;
+  --color-ink: #e6e8ec;
+  --color-muted: #9aa3b2;
+  --color-line: #2b303b;
+  --color-accent: #4a72e8;
+  --color-accent-hover: #5d82ee;
+  --color-danger: #f0776b;
+  --color-warn: #c2410c;
+  --color-warn-text: #fb923c;
+  --color-warn-ink: #fdba74;
+  --color-warn-bg: #2a1a12;
+  --color-queue: #ea580c;
+  --color-free: #22305a;
+  --color-free-day: #1a2340;
+  --color-pending-day: #3a2414;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    color-scheme: dark;
+    --color-canvas: #0f1115;
+    --color-surface: #171a21;
+    --color-subtle: #1c2028;
+    --color-ink: #e6e8ec;
+    --color-muted: #9aa3b2;
+    --color-line: #2b303b;
+    --color-accent: #4a72e8;
+    --color-accent-hover: #5d82ee;
+    --color-danger: #f0776b;
+    --color-warn: #c2410c;
+    --color-warn-text: #fb923c;
+    --color-warn-ink: #fdba74;
+    --color-warn-bg: #2a1a12;
+    --color-queue: #ea580c;
+    --color-free: #22305a;
+    --color-free-day: #1a2340;
+    --color-pending-day: #3a2414;
+  }
 }
 
 html,
@@ -31,12 +87,15 @@ button {
 }
 
 .fc {
-  --fc-border-color: #e5e7eb;
-  --fc-today-bg-color: rgb(47 91 211 / 0.06);
-  --fc-now-indicator-color: #2f5bd3;
-  --fc-button-bg-color: #fff;
-  --fc-button-border-color: #e5e7eb;
-  --fc-button-text-color: #111827;
+  --fc-border-color: var(--color-line);
+  --fc-today-bg-color: rgb(47 91 211 / 0.08);
+  --fc-now-indicator-color: var(--color-accent);
+  --fc-button-bg-color: var(--color-surface);
+  --fc-button-border-color: var(--color-line);
+  --fc-button-text-color: var(--color-ink);
+  --fc-page-bg-color: var(--color-surface);
+  --fc-neutral-bg-color: var(--color-subtle);
+  --fc-list-event-hover-bg-color: var(--color-subtle);
   font-size: 13px;
 }
 
@@ -54,8 +113,8 @@ button {
 
 .fc .fc-button-primary:not(:disabled).fc-button-active,
 .fc .fc-button-primary:hover {
-  background: #2f5bd3;
-  border-color: #2f5bd3;
+  background: var(--color-accent);
+  border-color: var(--color-accent);
   color: #fff;
 }
 
@@ -64,17 +123,17 @@ button {
 }
 
 .fc .fc-daygrid-day.day-free {
-  background: #eef2ff;
+  background: var(--color-free-day);
 }
 
 .fc .fc-daygrid-day.day-pending {
-  background: #ffedd5;
+  background: var(--color-pending-day);
 }
 
 .fc .fc-daygrid-day.day-busy {
-  background: #dbe4ff;
+  background: var(--color-free);
 }
 
 .fc .fc-daygrid-day.day-mixed {
-  background: linear-gradient(135deg, #dbe4ff 50%, #ffedd5 50%);
+  background: linear-gradient(135deg, var(--color-free) 50%, var(--color-pending-day) 50%);
 }

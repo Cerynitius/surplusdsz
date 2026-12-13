@@ -43,7 +43,7 @@ export default function AdminUsersPage() {
       <h1 className="text-xl font-semibold">成员（{rows.length}）</h1>
       <p className="-mt-3 text-sm text-muted">高级用户可以处理交给高级用户的工单；管理员能处理所有工单。</p>
       {msg ? <p className={msg.ok ? "text-sm text-accent" : "text-sm text-danger"}>{msg.text}</p> : null}
-      <div className="overflow-x-auto border border-line bg-white">
+      <div className="overflow-x-auto border border-line bg-surface">
         <table className="w-full min-w-[720px] text-sm">
           <thead className="border-b border-line">
             <tr><th className={thCls}>成员</th><th className={thCls}>身份</th><th className={thCls}>机器</th>

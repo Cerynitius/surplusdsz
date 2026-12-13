@@ -134,7 +134,7 @@ export function InstanceFiles({ iid }: { iid: string }) {
 
   return (
     <section
-      className={`border bg-white p-6 ${drag ? "border-accent" : "border-line"}`}
+      className={`border bg-surface p-6 ${drag ? "border-accent" : "border-line"}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDrag(true);

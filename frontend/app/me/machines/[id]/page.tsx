@@ -50,7 +50,7 @@ export default function EditMachinePage() {
       {user?.is_admin ? (
         <NodeConfigForm machineId={machine.id} />
       ) : (
-        <p className="mt-6 border border-line bg-white p-5 text-sm text-muted">
+        <p className="mt-6 border border-line bg-surface p-5 text-sm text-muted">
           按量实例（装节点程序，成员随开随用）由管理员接入。需要的话<Link href="/tickets/new" className="text-accent">提交工单</Link>。
         </p>
       )}

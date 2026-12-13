@@ -148,7 +148,7 @@ export function MachineForm({
 
   return (
     <form onSubmit={onSubmit} className="space-y-6">
-      <section className="border border-line bg-white p-5">
+      <section className="border border-line bg-surface p-5">
         <h2 className="font-medium">规格</h2>
         <div className="mt-4 grid gap-4 sm:grid-cols-2">
           <label className="block text-sm">
@@ -313,7 +313,7 @@ export function MachineForm({
         </div>
       </section>
 
-      <section className="border border-line bg-white p-5">
+      <section className="border border-line bg-surface p-5">
         <div className="flex items-center justify-between gap-3">
           <h2 className="font-medium">可预约时段</h2>
           <button

@@ -8,7 +8,7 @@ type Mode = "none" | "slice" | "whole";
 
 const STEP_MIB = 256;
 // number box next to a slider: the field look without fieldClass's full width
-const numBox = "w-24 shrink-0 rounded-none border border-line bg-white px-3 py-2 text-sm outline-none focus:border-accent";
+const numBox = "w-24 shrink-0 rounded-none border border-line bg-surface px-3 py-2 text-sm outline-none focus:border-accent";
 
 function modeOf(g: GpuSpec, cardMib: number): Mode {
   if (g.count <= 0) return "none";

@@ -37,7 +37,7 @@ export default function AdminBookingsPage() {
       <h1 className="text-xl font-semibold">全部预约（最近 500 条，共 {rows.length}）</h1>
       {error ? <p className="text-sm text-danger">{error}</p> : null}
       {rows.length === 0 ? <p className="text-sm text-muted">还没有预约</p> : (
-        <div className="overflow-x-auto border border-line bg-white">
+        <div className="overflow-x-auto border border-line bg-surface">
           <table className="w-full min-w-[720px] text-sm">
             <thead className="border-b border-line">
               <tr><th className={thCls}>机器</th><th className={thCls}>预约人</th><th className={thCls}>时段</th>
