@@ -116,11 +116,14 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         if m == "sd15":
             return 5.0, why + ["SD 1.5 出图约 4 GB 显存（512×512，fp16）"]
         if m == "sdxl":
-            # measured on a 10 GB slice: UNet + both text encoders loaded 7.1 GB, the default fp32 VAE
-            # decode of a 1024 image ran out of memory; VAE tiling does nothing at 1024 (default tile 1024)
-            return 12.0, why + ["SDXL 1024×1024：UNet 和两个文本编码器 fp16 载入就占 7.1 GB；VAE 默认升到 fp32 解码，"
-                                "1024 的图要再多 3 GB 以上（实测 10 GB 切片在解码时显存不足）",
-                                "VAE 分块解码对 1024 的图不起作用：默认分块大小就是 1024"]
+            # measured on a V100 (diffusers): UNet + both text encoders load 7.1 GB; the default fp32 VAE decode
+            # of a 1024 image peaked at 11.3 GB on a 12 GB slice (out of memory on 10 GB), 7.7 s per image;
+            # VAE tiles of 512 bring it to 8.8 GB (8.2 s). The default tile is 1024, so enable_tiling() alone
+            # does nothing at 1024.
+            return 12.0, why + ["SDXL 1024×1024：UNet 和两个文本编码器 fp16 载入 7.1 GB；VAE 默认升到 fp32 解码，"
+                                "实测峰值 11.3 GB，12 GB 切片每张约 7.7 秒（10 GB 在解码时显存不足）",
+                                "VAE 分块默认就是 1024，对 1024 的图不起作用；把分块调小"
+                                "（pipe.vae.enable_tiling(); pipe.vae.tile_sample_min_size = 512）峰值降到 8.8 GB，10 GB 切片就够，每张慢 0.5 秒"]
         return math.inf, why + ["Flux 的 fp16 权重放不进一张卡：用 fp8 / GGUF 量化，文本编码器放到 CPU（offload），给整卡"]
     if workload == "speech":
         # measured large-v3 fp16 on a V100, 30 s segments, 200 tokens each: 1 / 4 / 8 / 16 at a time
