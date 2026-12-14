@@ -63,6 +63,8 @@ fi
 # GNU nproc honours OMP_NUM_THREADS, so drop it for the count
 CPUS="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)"
 export OMP_NUM_THREADS=${CPUS} MKL_NUM_THREADS=${CPUS}
+# no transformers "hub kernels": their download fails through the mirror (Jupyter inherits this too)
+export DISABLE_KERNEL_MAPPING=1
 cat > /etc/profile.d/surplus.sh <<EOF
 export PATH=/opt/venv/bin:\$PATH
 export OMP_NUM_THREADS=${CPUS}
