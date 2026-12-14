@@ -68,6 +68,7 @@ export PATH=/opt/venv/bin:\$PATH
 export OMP_NUM_THREADS=${CPUS}
 export MKL_NUM_THREADS=${CPUS}
 export HF_ENDPOINT=https://hf-mirror.com
+export DISABLE_KERNEL_MAPPING=1
 export TZ=Asia/Shanghai
 export LANG=C.UTF-8
 EOF
@@ -77,6 +78,7 @@ PATH="/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 OMP_NUM_THREADS=${CPUS}
 MKL_NUM_THREADS=${CPUS}
 HF_ENDPOINT=https://hf-mirror.com
+DISABLE_KERNEL_MAPPING=1
 TZ=Asia/Shanghai
 LANG=C.UTF-8
 EOF

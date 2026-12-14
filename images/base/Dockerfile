@@ -27,6 +27,10 @@ RUN --mount=type=bind,from=wheels,target=/wheels \
         transformers accelerate datasets peft safetensors sentencepiece \
  && /opt/venv/bin/pip config --site set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
 
+# transformers would fetch "hub kernels" from huggingface.co when loading a quantized model
+# (load_in_4bit etc.); through the mirror that download fails with 401 and the load aborts.
+# Off: the plain PyTorch layers are used. `from_pretrained(..., use_kernels=True)` still opts in.
+ENV DISABLE_KERNEL_MAPPING=1
 COPY surplus-init /usr/local/bin/surplus-init
 # fresh host keys per instance, generated on first boot
 RUN chmod +x /usr/local/bin/surplus-init \
