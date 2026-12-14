@@ -139,6 +139,8 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         # fp16 + fp32 for the loss + their grads (~1.8 MB) plus the checkpointed layer inputs.
         # Measured Qwen2.5-3B LoRA r16 on a V100 (transformers + peft, fp16 autocast): weights 7.0 GB
         # loaded, 1 x 1024 -> 9.2 GB, 4 x 1024 and 1 x 4096 -> 15.0 GB; no checkpointing 1 x 1024 -> 13.8 GB.
+        # QLoRA (bitsandbytes nf4): 2.5 GB loaded (embeddings stay fp16), 1 x 1024 -> 5.3 GB, 1 x 4096 -> 12.1 GB,
+        # i.e. ~2.3 MB per token; 2.0 + 0.12 MB x B per token covers both.
         if m == "full":
             base = 16 * b
             why.append(f"全参数微调（fp16 混合精度 + Adam）每参数约 16 字节：{b:g}B ≈ {base:.0f} GB")
@@ -147,16 +149,17 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
             why.append(f"LoRA：fp16 权重 {base:.1f} GB 冻结，适配器和它的优化器只占几十 MB")
         else:
             base = 0.56 * b
-            why.append(f"QLoRA：4-bit 权重约 {base:.1f} GB，适配器和它的优化器只占几十 MB")
+            why.append(f"QLoRA：4-bit 权重约 {base:.1f} GB（词嵌入层仍是 fp16），适配器和它的优化器只占几十 MB")
+        fixed = 1.6 if m == "qlora" else 1.3      # CUDA context, allocator slack; QLoRA also its fp16 embeddings
         for tokens in (2048, 1024):                # a shorter step before a second card
-            act = tokens * (1.8 + 0.12 * b) / 1024
-            if base + act + 1.3 <= 15:
+            act = tokens * (2.0 + 0.12 * b) / 1024
+            if base + act + fixed <= 15:
                 break
         why.append(f"激活按每步 {tokens} 个 token（batch 1 × {tokens}）、开梯度检查点（gradient_checkpointing=True）算，约 {act:.1f} GB；"
                    "大词表（Qwen 15 万）的 logits 和它的梯度每个 token 就要约 1.8 MB")
-        why.append("实测 Qwen2.5-3B LoRA：batch 1 × 1024 开检查点峰值 9.2 GB、整卡每秒约 1800 token；不开检查点要 13.8 GB；"
-                   "4 × 1024 开检查点 15.0 GB")
-        return base + act + 1.3, why
+        why.append("实测 Qwen2.5-3B：LoRA batch 1 × 1024 开检查点峰值 9.2 GB（整卡每秒约 1800 token），不开检查点 13.8 GB；"
+                   "QLoRA 1 × 1024 开检查点 5.3 GB（每秒约 1400 token），1 × 4096 要 12.1 GB")
+        return base + act + fixed, why
 
     if workload == "train_small":
         m = float(p.get("model_m", 100))
