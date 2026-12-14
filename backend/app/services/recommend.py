@@ -104,7 +104,11 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
                    "生成合计每秒约 140 个 token；用 transformers 把 8 个长提示一次性一起预填充会显存不足")
         return w * 1.2 + 0.8 + extra, why
     if workload == "embed_rag":
+        # measured bge-m3 fp16 on a V100: 32 / 64 / 128 x 512 tokens peaked at 3.6 / 4.6 / 6.7 GB,
+        # 1 / 4 x 8192 at 3.0 / 4.6 GB; 37 docs of 512 tokens per second on a card, 13.5 on the 4 GB slice
         return 4.0, ["Embedding / 重排模型（bge-m3、bge-reranker 等）fp16 只有 1–3 GB，加批量推理的激活",
+                     "实测 bge-m3：4 GB 放得下 batch 32 × 512 token（峰值 3.6 GB）或一次一段 8192 token（3.0 GB）；"
+                     "batch 64 要 4.6 GB。编码速度跟算力份额走：4 GB 切片（约 27% 算力）每秒约 13 段 512 token，整卡约 37 段",
                      "这里只算检索部分；RAG 里生成回答的大模型按「大模型推理」或「大模型 API 服务」另算"]
     if workload == "diffusion":
         m = p.get("sd_model", "sdxl")
