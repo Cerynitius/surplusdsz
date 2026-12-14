@@ -112,10 +112,19 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         if m == "sd15":
             return 5.0, why + ["SD 1.5 出图约 4 GB 显存（512×512，fp16）"]
         if m == "sdxl":
-            return 10.0, why + ["SDXL 出图约 9 GB 显存（1024×1024，fp16，VAE 分块解码）"]
+            # measured on a 10 GB slice: UNet + both text encoders loaded 7.1 GB, the default fp32 VAE
+            # decode of a 1024 image ran out of memory; VAE tiling does nothing at 1024 (default tile 1024)
+            return 12.0, why + ["SDXL 1024×1024：UNet 和两个文本编码器 fp16 载入就占 7.1 GB；VAE 默认升到 fp32 解码，"
+                                "1024 的图要再多 3 GB 以上（实测 10 GB 切片在解码时显存不足）",
+                                "VAE 分块解码对 1024 的图不起作用：默认分块大小就是 1024"]
         return math.inf, why + ["Flux 的 fp16 权重放不进一张卡：用 fp8 / GGUF 量化，文本编码器放到 CPU（offload），给整卡"]
     if workload == "speech":
-        return 6.0, ["Whisper large-v3 fp16 约 4 GB，批量转写再加 1–2 GB；TTS 模型大多更小"]
+        # measured large-v3 fp16 on a V100, 30 s segments, 200 tokens each: 1 / 4 / 8 / 16 at a time
+        # peaked at 3.7 / 4.6 / 5.7 / 8.0 GB and transcribed 3.8 / 14 / 27 / 54 s of audio per second
+        return 6.0, ["Whisper large-v3 fp16 载入约 3.5 GB；6 GB 放得下一次 8 段 30 秒音频（实测峰值 5.7 GB），"
+                     "每秒转写约 27 秒音频",
+                     "批量越大越快：一次 1 段每秒只转写约 4 秒音频，16 段约 54 秒（要 8 GB）；单段速度卡在 CPU 上，切片和整卡一样快",
+                     "TTS 模型大多更小"]
     if workload == "rl_sim":
         return 4.0, ["策略网络一般很小，显存给几 GB 就够；瓶颈在 CPU 上跑的环境"]
     if workload == "cuda_dev":
