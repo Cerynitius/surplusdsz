@@ -188,3 +188,40 @@ def test_odd_instance_borrows_its_own_spare_thread_first_and_nobody_else_does():
     out = plan([one, other], free=[16, 3, 19], node_of=lambda c: 0, p=P, siblings=sib)
     assert out["one"] == [16]
     assert 16 not in out["o"]
+
+
+def test_idle_odd_instance_lends_its_last_core_and_gets_it_back(tmp_path, monkeypatch):
+    """An idle 3-CPU instance (threads 0,1,8, spare 9 held) offers core 1/9 like a 4-thread one
+    would; a new instance placed there moves off as soon as the owner is busy again."""
+    import threading, time
+    from types import SimpleNamespace
+    from surplus_node import balloon as bm, docker_ops
+    from surplus_node.allocator import Allocation
+    from surplus_node.state import Instance, State
+    monkeypatch.setattr(docker_ops, "docker", lambda *a, **k: None)
+    core = lambda a, b: SimpleNamespace(threads=[a, b])
+    topo = SimpleNamespace(nodes={0: [core(i, i + 8) for i in range(8)]}, node_of=lambda c: 0)
+    st = State(tmp_path / "s.db")
+    def put(iid, alloc):
+        st.save(Instance(id=iid, name=iid, spec={}, ports={}, password="x", created_at=0.0,
+                         alloc=alloc, running=True, container="c-" + iid))
+    mgr = SimpleNamespace(state=st, topo=topo, lock=threading.RLock(),
+                          alloc=SimpleNamespace(cpu_allocatable=list(range(16))),
+                          running_allocs=lambda: [Allocation.from_dict(i.alloc) for i in st.list()])
+    b = bm.Balloon.__new__(bm.Balloon)
+    b.manager, b.s, b.p = mgr, SimpleNamespace(cpu_idle_after_s=0, cpu_squeezed_share=0.2), bm.Params(keep=2)
+    b._sib = {t: tuple(c.threads) for c in topo.nodes[0] for t in c.threads}
+    b.squeezed = {}
+    put("own", {"cpus": [0, 1, 8], "hold": [0, 1, 8, 9], "mems": [0], "mem_gb": 1})
+    b.idle_since = {"own": time.time() - 10}
+    assert b.idle_threads() == {1, 9}
+    # a 2-thread guest placed there: both threads (spare included) are loaned
+    put("gst", {"cpus": [1, 9], "mems": [0], "mem_gb": 1, "loaned": [1, 9]})
+    assert b.idle_threads() == set()                     # loaned once only
+    running = list(st.list())
+    b._elastic(running, {"own": 0.0, "gst": 2.0})        # owner idle: stays
+    assert st.get("gst").alloc["cpus"] == [1, 9]
+    running = list(st.list())
+    b._elastic(running, {"own": 1.0, "gst": 2.0})        # owner busy: guest moves to a free core
+    g = st.get("gst").alloc
+    assert set(g["cpus"]).isdisjoint({0, 1, 8, 9}) and len(g["cpus"]) == 2 and g["loaned"] == []

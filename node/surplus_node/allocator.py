@@ -104,7 +104,7 @@ class Allocation:
     # the whole cores they sit on; the spare hyperthread stays empty, see _odd)
     cpu_quota: float | None = None
     hold: list[int] = field(default_factory=list)
-    # elastic CPU: threads of cpus that belonged to an instance idle at allocation time. Their owner
+    # elastic CPU: threads of held that belonged to an instance idle at allocation time. Their owner
     # keeps them; when it wakes the balloon moves this instance to free cores (or lowers its
     # cpu.weight until there are some), and once the owner stops they are simply ours
     loaned: list[int] = field(default_factory=list)
@@ -253,7 +253,8 @@ class Allocator:
                     raise
                 hold = self._pick_cpus(int(spec.cpus), used, gpu_nodes, None, soft=soft)
             cpus, hold = self._odd(int(spec.cpus), hold, prefer)
-        loaned = sorted(set(cpus) & set(idle)) if quota is None else []
+        # (an odd request's held spare counts too: it may sit on an idle owner's core)
+        loaned = sorted(set(hold or cpus) & set(idle)) if quota is None else []
         mems = sorted({self.topo.node_of(c) for c in cpus})
         return Allocation(cpus=cpus, mems=mems, mem_gb=spec.mem_gb, gpus=gpus, cpu_quota=quota, hold=hold,
                           loaned=loaned)

@@ -321,3 +321,16 @@ def test_odd_request_runs_on_its_threads_and_holds_the_spare():
     from surplus_node.allocator import Allocation
     b = Allocation.from_dict(one.to_dict())
     assert b.cpus == one.cpus and b.held == one.held and b.cpu_quota is None
+
+
+def test_new_instance_on_an_idle_odd_owners_core_has_the_spare_on_loan():
+    al = mk()
+    owner = al.allocate(Spec(3, 4), [])                   # 3 threads, spare held
+    spare = (set(owner.held) - set(owner.cpus)).pop()
+    core = {spare, (spare + 44) % 88}                     # the owner's last core
+    big = al.allocate(Spec(80, 8), [owner])               # every other core taken
+    idle = core                                           # what idle_threads offers for it
+    two = al.allocate(Spec(2, 2), [owner, big], idle=idle)
+    assert set(two.cpus) == core and set(two.loaned) == core
+    one = al.allocate(Spec(1, 2), [owner, big], idle=idle)
+    assert len(one.cpus) == 1 and set(one.held) == core and set(one.loaned) == core

@@ -311,7 +311,8 @@ class Balloon:
             since = self.idle_since.get(inst.id)
             if since is None or now - since < self.s.cpu_idle_after_s:
                 continue
-            own = [c for c in a["cpus"] if c not in loaned]
+            # held, not cpus: an odd instance's spare thread makes its last core whole (and idle)
+            own = [c for c in (a.get("hold") or a["cpus"]) if c not in loaned]
             kept = kept_threads(own, self.p.keep, self.siblings)
             out |= {c for c in own if c not in kept}
         # whole cores only
@@ -322,7 +323,8 @@ class Balloon:
         again, move off its threads to free whole cores, or (none free) yield by cpu.weight."""
         owners: dict[int, str] = {}
         for inst in running:
-            for c in inst.alloc["cpus"]:
+            # held, not cpus: an odd instance's spare thread is its own (it may have been placed on)
+            for c in (inst.alloc.get("hold") or inst.alloc["cpus"]):
                 if c not in (inst.alloc.get("loaned") or []):
                     owners[c] = inst.id
         # every running instance, fractional ones included (their whole core is theirs)
@@ -356,10 +358,10 @@ class Balloon:
                     new = whole[:len(want)]       # an odd count leaves the last core's spare thread empty
                     alloc["cpus"] = sorted([c for c in alloc["cpus"] if c not in want] + new)
                     alloc["mems"] = sorted({self.manager.topo.node_of(c) for c in alloc["cpus"]})
+                    gone_cores = {s for c in want for s in self.siblings(c)}
                     if alloc.get("hold"):         # odd request: it holds whole cores
-                        gone_cores = {s for c in want for s in self.siblings(c)}
                         alloc["hold"] = sorted((set(alloc["hold"]) - gone_cores) | set(whole))
-                    loaned = [c for c in loaned if c not in want]
+                    loaned = [c for c in loaned if c not in gone_cores]
                     held |= set(whole)
                     self.squeezed.pop(inst.id, None)        # cap goes; recomputed next tick if still needed
                     try:
@@ -451,9 +453,11 @@ class Balloon:
             return None
         lent = 0
         mine = None
+        mine_held: set[int] = set()
         for inst in self.manager.state.list():
             if inst.id == iid and inst.alloc:
                 mine = set(inst.alloc["cpus"])
+                mine_held = set(inst.alloc.get("hold") or inst.alloc["cpus"])
         loaned_out = 0
         my_loaned: list[int] = []
         if mine:
@@ -464,7 +468,7 @@ class Balloon:
                     if inst.id == iid:
                         my_loaned = ln
                     else:
-                        loaned_out += sum(1 for c in ln if c in mine)
+                        loaned_out += sum(1 for c in ln if c in mine_held)
         pres = self.pressure.get(iid)
         since = self.idle_since.get(iid)
         return {"borrowed_threads": len(b), "lent_threads": lent,
