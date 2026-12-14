@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -35,7 +36,8 @@ def container_name(iid: str) -> str:
 # sec5: own /sys/devices/system/node; AppArmor surplus-instance (no host disks / per-node pages)
 # sec6: HAMi preload also on whole cards (NVML shows only the instance's own processes)
 # sec7: runtime surplus-runc (no tmpfs masks in df) + AppArmor denies host sensors/DMI/kernel info
-SECURITY_VERSION = "sec7"
+# sec8: explicit --device for the NVIDIA nodes (a systemd daemon-reload no longer takes the GPUs away)
+SECURITY_VERSION = "sec8"
 INIT_SCRIPT = Path(__file__).resolve().parent / "assets" / "surplus-init"
 BENCH_SCRIPT = Path(__file__).resolve().parent / "assets" / "surplus-bench"  # `surplus-bench` in every instance
 
@@ -51,6 +53,30 @@ def gpu_signature(alloc: Allocation | None) -> str:
     if not alloc or not alloc.gpus:
         return f"{_sec()}|none"
     return f"{_sec()}|" + json.dumps([[g.uuid, g.mem_limit_mib, g.sm_limit_pct] for g in alloc.gpus])
+
+
+NVIDIA_CONTROL_NODES = ("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset")
+
+
+def nvidia_device_args(uuids: list[str]) -> list[str]:
+    """`--device` for every node a CUDA process opens: the instance's own cards and the control nodes.
+
+    With docker's systemd cgroup driver the device rules nvidia-container-runtime adds when the
+    container starts are not part of the scope unit, so any `systemctl daemon-reload` on the host
+    drops them and the container loses its GPUs (NVML "Unknown Error", cuInit 100) until it is
+    restarted. Rules from --device are written into the unit and survive (NVIDIA's documented fix).
+    """
+    out = subprocess.run(["nvidia-smi", "--query-gpu=uuid,pci.bus_id", "--format=csv,noheader"],
+                         capture_output=True, text=True, timeout=20, check=True).stdout
+    # nvidia-smi gives 00000000:02:00.0; /proc/driver/nvidia wants 0000:02:00.0
+    bus_of = {u.strip(): b.strip()[-12:].lower() for u, b in (l.split(",") for l in out.strip().splitlines())}
+    nodes = []
+    for u in uuids:
+        info = Path(f"/proc/driver/nvidia/gpus/{bus_of[u]}/information").read_text()
+        minor = int(re.search(r"Device Minor:\s*(\d+)", info).group(1))
+        nodes.append(f"/dev/nvidia{minor}")
+    nodes += [n for n in NVIDIA_CONTROL_NODES if os.path.exists(n)]
+    return [a for n in nodes for a in ("--device", n)]
 
 
 def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dict, data_dir: Path,
@@ -84,6 +110,11 @@ def create(*, iid: str, hostname: str, image: str, alloc: Allocation, ports: dic
     if alloc.gpus:
         uuids = ",".join(g.uuid for g in alloc.gpus)
         args += ["--gpus", f'"device={uuids}"', "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility"]
+        try:
+            args += nvidia_device_args([g.uuid for g in alloc.gpus])
+        except (OSError, subprocess.SubprocessError, KeyError, AttributeError, ValueError) as e:
+            # still a working GPU container; only a host daemon-reload would take its GPUs away
+            print(f"surplus-node: no explicit NVIDIA --device for {name}: {e!r}", flush=True)
         # HAMi on every GPU instance: slices get their memory/SM limits from it, and all GPU
         # instances get NVML filtered to their own processes and utilisation (patched HAMi-core,
         # node/hami/); a whole card sets no limit, so nothing else changes for it
