@@ -13,6 +13,7 @@ const PARAM_FIELDS: Record<string, { key: string; label: string; type: "number" 
   llm_infer: [
     { key: "model_b", label: "模型参数量（B）", type: "number", def: "7" },
     { key: "quant", label: "精度", type: "select", options: [["fp16", "fp16"], ["int8", "int8"], ["int4", "int4（GPTQ / AWQ / GGUF Q4）"]], def: "fp16" },
+    { key: "ctx_k", label: "上下文长度（K tokens）", type: "number", def: "8" },
   ],
   llm_finetune: [
     { key: "model_b", label: "模型参数量（B）", type: "number", def: "7" },

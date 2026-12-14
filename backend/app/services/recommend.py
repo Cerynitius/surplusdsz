@@ -14,7 +14,7 @@ WORKLOADS: dict[str, dict[str, Any]] = {
     "web_service": {"label": "网站 / 后端 / 爬虫 / 机器人（不带 GPU）", "params": ["traffic"]},
     "cpu_batch": {"label": "数据预处理 / 编译 / 纯 CPU 计算", "params": ["threads"]},
     "data_science": {"label": "表格数据分析（pandas / sklearn / XGBoost）", "params": ["data_gb"]},
-    "llm_infer": {"label": "大模型推理（自己用，单路）", "params": ["model_b", "quant"]},
+    "llm_infer": {"label": "大模型推理（自己用，单路）", "params": ["model_b", "quant", "ctx_k"]},
     "llm_serve": {"label": "大模型 API 服务（多人同时调用）", "params": ["model_b", "quant", "concurrency", "ctx_k"]},
     "llm_finetune": {"label": "大模型微调", "params": ["model_b", "method"]},
     "embed_rag": {"label": "Embedding / 向量检索 / 重排", "params": []},
@@ -72,9 +72,20 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         return 3.0, ["调试和小实验一般用不到几 GB 显存"]
     if workload == "llm_infer":
         b, q = float(p.get("model_b", 7)), p.get("quant", "fp16")
+        ctx_k = max(1.0, float(p.get("ctx_k") or 8))
         w = b * BYTES_PER_PARAM.get(q, 2.0)
-        need = w * 1.2 + 0.8
+        # one stream, prompt prefilled in one piece (transformers, llama.cpp without -ub): besides the
+        # KV cache the prefill activations grow with the prompt. Measured 3B fp16 on a V100:
+        # 8K prompt +0.34 GB over the loaded weights, 30K +3.55 GB -> ~0.146 MB per token at 3B,
+        # scaled like the KV cache (sqrt of size); the 20 % of the weights covers the first ~8K.
+        long_ = ctx_k * 1024 * 0.24 * math.sqrt(max(b, 0.5) / 8) / 1024
+        extra = max(0.0, long_ - 0.2 * w)
+        need = w * 1.2 + 0.8 + extra
         why.append(f"{b:g}B 模型 {q} 权重约 {w:.1f} GB，加 20% KV cache / 激活和约 0.8 GB 运行时开销")
+        if extra > 0:
+            why.append(f"{ctx_k:g}K 上下文：KV cache 加整段预填充的激活约 {long_:.1f} GB，超出那 20% 的部分（{extra:.1f} GB）另加")
+        why.append("实测 3B fp16 在 8 GB 切片里：8K 上下文峰值 7.2 GB，30K 上下文要 10.4 GB（放不下，所以上下文要按实际长度填）；"
+                   "生成每秒约 18 个 token，整卡也只有 20 个，单路生成卡在 CPU 发 kernel 的速度上，不是切片限速")
         why.append("按一个人用、一次一路估算；要给多人同时调用，选「大模型 API 服务」，它按并发路数和上下文算 KV cache")
         return need, why
     if workload == "llm_serve":
@@ -89,6 +100,8 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         extra = max(0.0, kv - 0.2 * w)
         why.append(f"{b:g}B {q} 权重约 {w:.1f} GB，和「大模型推理」一样先加 20% 和 0.8 GB 运行时开销")
         why.append(f"{conc} 路并发 × {ctx_k:g}K 上下文的 KV cache 约 {kv:.1f} GB，超出那 20% 的部分（{extra:.1f} GB）另加")
+        why.append("按分块预填充的服务引擎估算（llama-server、LMDeploy 都是）：实测 3B fp16、8 路 × 8K 在推荐的 12 GB 切片里峰值 11.3 GB，"
+                   "生成合计每秒约 140 个 token；用 transformers 把 8 个长提示一次性一起预填充会显存不足")
         return w * 1.2 + 0.8 + extra, why
     if workload == "embed_rag":
         return 4.0, ["Embedding / 重排模型（bge-m3、bge-reranker 等）fp16 只有 1–3 GB，加批量推理的激活",
@@ -109,20 +122,45 @@ def _gpu_need_gb(workload: str, p: dict) -> tuple[float, list[str]]:
         return math.inf, ["测算子性能要独占整卡：和别人共用一张卡时，对方的负载会干扰计时"]
     if workload == "llm_finetune":
         b, m = float(p.get("model_b", 7)), p.get("method", "qlora")
+        # per token of a step, gradient checkpointing on: the vocab logits of a 150K-vocab model in
+        # fp16 + fp32 for the loss + their grads (~1.8 MB) plus the checkpointed layer inputs.
+        # Measured Qwen2.5-3B LoRA r16 on a V100 (transformers + peft, fp16 autocast): weights 7.0 GB
+        # loaded, 1 x 1024 -> 9.2 GB, 4 x 1024 and 1 x 4096 -> 15.0 GB; no checkpointing 1 x 1024 -> 13.8 GB.
         if m == "full":
-            need = 16 * b + 2
-            why.append(f"全参数微调（fp16 混合精度 + Adam）每参数约 16 字节：{b:g}B ≈ {16*b:.0f} GB")
+            base = 16 * b
+            why.append(f"全参数微调（fp16 混合精度 + Adam）每参数约 16 字节：{b:g}B ≈ {base:.0f} GB")
         elif m == "lora":
-            need = 2 * b * 1.15 + 2
-            why.append(f"LoRA：fp16 权重 {2*b:.1f} GB 冻结，加适配器、优化器和激活约 {0.3*b+2:.1f} GB")
+            base = 2 * b
+            why.append(f"LoRA：fp16 权重 {base:.1f} GB 冻结，适配器和它的优化器只占几十 MB")
         else:
-            need = 0.56 * b + 0.3 * b + 2
-            why.append(f"QLoRA：4-bit 权重约 {0.56*b:.1f} GB，加激活和适配器约 {0.3*b+2:.1f} GB")
-        return need, why
+            base = 0.56 * b
+            why.append(f"QLoRA：4-bit 权重约 {base:.1f} GB，适配器和它的优化器只占几十 MB")
+        for tokens in (2048, 1024):                # a shorter step before a second card
+            act = tokens * (1.8 + 0.12 * b) / 1024
+            if base + act + 1.3 <= 15:
+                break
+        why.append(f"激活按每步 {tokens} 个 token（batch 1 × {tokens}）、开梯度检查点（gradient_checkpointing=True）算，约 {act:.1f} GB；"
+                   "大词表（Qwen 15 万）的 logits 和它的梯度每个 token 就要约 1.8 MB")
+        why.append("实测 Qwen2.5-3B LoRA：batch 1 × 1024 开检查点峰值 9.2 GB、整卡每秒约 1800 token；不开检查点要 13.8 GB；"
+                   "4 × 1024 开检查点 15.0 GB")
+        return base + act + 1.3, why
+
     if workload == "train_small":
         m = float(p.get("model_m", 100))
-        need = 0.016 * m + 3
-        why.append(f"{m:g}M 参数 × 每参数约 16 字节（权重 + 梯度 + Adam）≈ {0.016*m:.1f} GB，加约 3 GB 激活")
+        # per token of the batch: the vocab logits in fp16 + fp32 for the loss + their grads (~0.6 MB at a
+        # 50K vocab) plus layer activations growing with the model. Measured GPT-2 124M on a V100
+        # (transformers, fp16 autocast + AdamW): batch 2/4/8 x 1024 peaked at 5.5/8.6/14.5 GB,
+        # i.e. 2 GB of model states + ~1.5 MB per token.
+        for tokens in (4096, 2048, 1024):          # a smaller batch before a second card
+            act = tokens * (0.6 + 0.0073 * m) / 1024
+            need = 0.016 * m + act + 0.8
+            if need <= 15:
+                break
+        why.append(f"{m:g}M 参数 × 每参数约 16 字节（权重 + 梯度 + Adam）≈ {0.016*m:.1f} GB")
+        why.append(f"激活按每步 {tokens} 个 token（batch {tokens // 1024} × 1024）算，约 {act:.1f} GB："
+                   "词表 logits 和它的梯度每个 token 就要约 0.6 MB")
+        why.append("实测 GPT-2 124M（fp16 混合精度 + AdamW）：batch 2 / 4 / 8 × 1024 的显存峰值 5.5 / 8.6 / 14.5 GB，"
+                   "整卡每秒约 3 万 token。显存不够就减 batch、用梯度累积")
         return need, why
     if workload in ("cv_train", "multi_gpu"):
         return math.inf, ["视觉训练的 batch 越大越快，给整卡"]
